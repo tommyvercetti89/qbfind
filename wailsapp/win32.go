@@ -18,6 +18,7 @@ const (
 
 	FO_COPY               = 0x0002
 	FOF_RENAMEONCOLLISION = 0x0008
+	FOF_NOCONFIRMATION    = 0x0010
 	FOF_ALLOWUNDO         = 0x0040
 	FOF_NOCONFIRMMKDIR    = 0x0200
 
@@ -63,6 +64,10 @@ const (
 	FILE_SHARE_DELETE             = 0x00000004
 	OPEN_EXISTING                 = 3
 	FILE_FLAG_BACKUP_SEMANTICS    = 0x02000000
+	FILE_FLAG_OVERLAPPED          = 0x40000000
+	ERROR_IO_PENDING              = 997
+	WAIT_OBJECT_0                 = 0x00000000
+	INFINITE                      = 0xFFFFFFFF
 	INVALID_HANDLE_VALUE          = ^uintptr(0)
 	FILE_NOTIFY_CHANGE_FILE_NAME  = 0x00000001
 	FILE_NOTIFY_CHANGE_DIR_NAME   = 0x00000002
@@ -93,10 +98,15 @@ var (
 	procGetDriveType       = kernel32.NewProc("GetDriveTypeW")
 	procGetDiskFreeSpaceEx    = kernel32.NewProc("GetDiskFreeSpaceExW")
 	procSetErrorMode          = kernel32.NewProc("SetErrorMode")
-	procCreateFileW           = kernel32.NewProc("CreateFileW")
-	procReadDirectoryChangesW = kernel32.NewProc("ReadDirectoryChangesW")
-	procCloseHandle           = kernel32.NewProc("CloseHandle")
-	procCancelIoEx            = kernel32.NewProc("CancelIoEx")
+	procCreateFileW            = kernel32.NewProc("CreateFileW")
+	procReadDirectoryChangesW  = kernel32.NewProc("ReadDirectoryChangesW")
+	procCloseHandle            = kernel32.NewProc("CloseHandle")
+	procCancelIoEx             = kernel32.NewProc("CancelIoEx")
+	procCreateEventW           = kernel32.NewProc("CreateEventW")
+	procSetEvent               = kernel32.NewProc("SetEvent")
+	procResetEvent             = kernel32.NewProc("ResetEvent")
+	procWaitForMultipleObjects = kernel32.NewProc("WaitForMultipleObjects")
+	procGetOverlappedResult    = kernel32.NewProc("GetOverlappedResult")
 	procGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
 	procGlobalLock       = kernel32.NewProc("GlobalLock")
 	procGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
@@ -121,6 +131,14 @@ type RECT struct {
 	Top    int32
 	Right  int32
 	Bottom int32
+}
+
+type OVERLAPPED struct {
+	Internal     uintptr
+	InternalHigh uintptr
+	Offset       uint32
+	OffsetHigh   uint32
+	HEvent       uintptr
 }
 
 type SHFILEOPSTRUCT struct {

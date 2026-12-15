@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,24 +20,34 @@ import (
 	"unsafe"
 )
 
+const maxOpenBatch = 15
+
+var uiMsgSeq uint64
+
+// openSelected, seçili öğelerden en fazla maxOpenBatch tanesini varsayılan uygulamayla açar.
 func openSelected() {
 	entries := selectedEntries()
 	if len(entries) == 0 {
 		warn(ui().WarnSelect)
 		return
 	}
+	if len(entries) > maxOpenBatch {
+		entries = entries[:maxOpenBatch]
+	}
 	for _, e := range entries {
 		shellExecute(app.hwnd, "open", e.Path, "", "")
 	}
 }
 
+// showSelectedInExplorer, seçili öğeyi Windows Gezgini içinde vurgulayarak gösterir.
 func showSelectedInExplorer() {
 	e, ok := selectedEntry()
 	if !ok {
 		warn(ui().WarnSelect)
 		return
 	}
-	args := `/select,"` + e.Path + `"`
+	cleanPath := strings.ReplaceAll(e.Path, `"`, "")
+	args := `/select,"` + cleanPath + `"`
 	shellExecute(app.hwnd, "open", "explorer.exe", args, "")
 }
 
@@ -98,6 +109,37 @@ func renameSelected() {
 	procSendMessage.Call(app.hList, LVM_EDITLABELW, uintptr(idx), 0)
 }
 
+// validateFileName, dosya adının Windows kurallarına ve ayrılmış aygıt adlarına uygun olup olmadığını doğrular.
+func validateFileName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 255 {
+		return false
+	}
+	last := name[len(name)-1]
+	if last == '.' || last == ' ' {
+		return false
+	}
+	if strings.ContainsAny(name, `\/:*?"<>|`) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7F {
+			return false
+		}
+	}
+	stem := name
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return false
+	}
+	return true
+}
+
+// applyRename, ListView içi ad düzenlemesini doğrular, diske uygular ve bellek içi dizini günceller.
 func applyRename(info *NMLVDISPINFO) {
 	if info.Item.PszText == nil {
 		return
@@ -111,68 +153,133 @@ func applyRename(info *NMLVDISPINFO) {
 	if newName == "" || newName == old.Name {
 		return
 	}
-	if strings.ContainsAny(newName, `\/:*?"<>|`) {
+	if !validateFileName(newName) {
 		warn(ui().RenameInvalid)
 		return
 	}
 	newPath := filepath.Join(filepath.Dir(old.Path), newName)
+	if !strings.EqualFold(old.Path, newPath) {
+		if _, err := os.Lstat(newPath); err == nil {
+			warn(ui().RenameInvalid)
+			return
+		}
+	}
 	if err := os.Rename(old.Path, newPath); err != nil {
 		warn(err.Error())
 		return
 	}
-	info2, err := os.Stat(newPath)
+	info2, err := os.Lstat(newPath)
 	if err != nil {
 		warn(err.Error())
 		return
 	}
 	newEntry := makeEntry(newPath, newName, info2, info2.IsDir())
 	app.results[idx] = newEntry
-	updateMasterEntryByLowerPath(old.LowerPath, newEntry)
-	buildQuickEntryIndex(watchRoots)
+	updateMasterEntryByLowerPath(old.Path, newEntry)
+	watchMu.Lock()
+	roots := append([]string(nil), watchRoots...)
+	watchMu.Unlock()
+	buildQuickEntryIndex(roots)
 	procInvalidateRect.Call(app.hList, 0, 1)
 }
 
+// removeEntriesByPath, silinen dosya/klasör yollarını ve alt öğelerini yeni dilim tahsis etmeden yerinde çıkarır.
 func removeEntriesByPath(paths []string) {
-	keys := make(map[string]struct{}, len(paths))
-	for _, p := range paths {
-		keys[searchFold(p)] = struct{}{}
+	if len(paths) == 0 {
+		return
 	}
-	app.mu.Lock()
-	entries := make([]fileEntry, 0, len(app.entries))
-	for _, e := range app.entries {
-		if _, found := keys[e.LowerPath]; found {
+	keys := make(map[string]struct{}, len(paths))
+	prefixes := make([]string, 0, len(paths))
+	for _, p := range paths {
+		folded := searchFold(p)
+		if folded == "" {
 			continue
 		}
-		entries = append(entries, e)
+		keys[folded] = struct{}{}
+		if !strings.HasSuffix(folded, `\`) {
+			prefixes = append(prefixes, folded+`\`)
+		} else {
+			prefixes = append(prefixes, folded)
+		}
 	}
-	app.entries = entries
+	matchesRemoved := func(lp string) bool {
+		if _, found := keys[lp]; found {
+			return true
+		}
+		for _, pref := range prefixes {
+			if strings.HasPrefix(lp, pref) {
+				return true
+			}
+		}
+		return false
+	}
+
+	app.mu.Lock()
+	write := 0
+	for i := range app.entries {
+		if matchesRemoved(app.entries[i].LowerPath) {
+			continue
+		}
+		if write != i {
+			app.entries[write] = app.entries[i]
+		}
+		write++
+	}
+	clear(app.entries[write:])
+	app.entries = app.entries[:write]
+	n := len(app.entries)
 	app.mu.Unlock()
-	atomic.StoreInt64(&indexedCount, int64(len(entries)))
-	buildQuickEntryIndex(watchRoots)
+	atomic.StoreInt64(&indexedCount, int64(n))
+	watchMu.Lock()
+	roots := append([]string(nil), watchRoots...)
+	watchMu.Unlock()
+	buildQuickEntryIndex(roots)
 
 	results := make([]fileEntry, 0, len(app.results))
 	for _, e := range app.results {
-		if _, found := keys[e.LowerPath]; found {
+		if matchesRemoved(e.LowerPath) {
 			continue
 		}
 		results = append(results, e)
 	}
 	app.results = results
-	procSendMessage.Call(app.hList, LVM_SETITEMCOUNT, uintptr(len(app.results)), 0)
-	procInvalidateRect.Call(app.hList, 0, 1)
+	if app.hList != 0 {
+		procSendMessage.Call(app.hList, LVM_SETITEMCOUNT, uintptr(len(app.results)), 0)
+		procInvalidateRect.Call(app.hList, 0, 1)
+	}
 }
 
-func updateMasterEntryByLowerPath(lowerPath string, newEntry fileEntry) {
+// updateMasterEntryByLowerPath, yeniden adlandırılan öğeyi ve alt klasör ise çocuk yollarını UTF-8 bayt uzunluğunu koruyarak yerinde günceller.
+func updateMasterEntryByLowerPath(oldOrigPath string, newEntry fileEntry) {
+	lowerPath := searchFold(oldOrigPath)
+	oldPrefix := lowerPath + `\`
+	newPrefix := newEntry.LowerPath + `\`
+	newOrigPrefix := newEntry.Path + `\`
 	app.mu.Lock()
-	entries := make([]fileEntry, len(app.entries))
-	copy(entries, app.entries)
-	for i := range entries {
-		if entries[i].LowerPath == lowerPath {
-			entries[i] = newEntry
-			break
+	for i := range app.entries {
+		e := &app.entries[i]
+		if e.LowerPath == lowerPath {
+			*e = newEntry
+			if !newEntry.IsDir {
+				break
+			}
+			continue
+		}
+		if newEntry.IsDir && strings.HasPrefix(e.LowerPath, oldPrefix) {
+			relOrig := ""
+			if len(e.Path) > len(oldOrigPath)+1 && (e.Path[len(oldOrigPath)] == '\\' || e.Path[len(oldOrigPath)] == '/') {
+				relOrig = e.Path[len(oldOrigPath)+1:]
+			} else {
+				relOrig = e.Name
+			}
+			e.Path = newOrigPrefix + relOrig
+			e.LowerPath = newPrefix + e.LowerPath[len(oldPrefix):]
+			e.Name = baseNameSlice(e.Path)
+			e.LowerName = lowerBaseName(e.LowerPath, e.Name)
+			e.LowerExt = lowerExtension(e.LowerName)
+			e.Priority = entryPriorityFromLower(e.LowerPath)
 		}
 	}
-	app.entries = entries
 	app.mu.Unlock()
 }
 
@@ -259,7 +366,7 @@ type uiNotice struct {
 }
 
 func postNotice(n *uiNotice) {
-	key := uintptr(unsafe.Pointer(n))
+	key := uintptr(atomic.AddUint64(&uiMsgSeq, 1))
 	pendingUI.Store(key, n)
 	if ret, _, _ := procPostMessage.Call(app.hwnd, WM_UIMSG, 0, key); ret == 0 {
 		pendingUI.Delete(key)
@@ -268,6 +375,11 @@ func postNotice(n *uiNotice) {
 
 func checkForUpdates() {
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logPanic("checkForUpdates", r)
+			}
+		}()
 		s := ui()
 		tag, err := fetchLatestTag()
 		if err != nil {
@@ -304,7 +416,7 @@ func fetchLatestTag() (string, error) {
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return "", err
 	}
 	return payload.TagName, nil
@@ -365,6 +477,28 @@ func shellCopyTo(from []string, to string) error {
 	return nil
 }
 
+// readPreviewBytes, yalnızca normal dosyaları gerçek disk boyutunu doğrulayıp bellek sınırıyla okur.
+func readPreviewBytes(path, ext string) ([]byte, bool) {
+	limit := int64(64 * 1024)
+	if isTextPreviewExtension(ext) {
+		limit = 256 * 1024
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, false
+	}
+	return data, true
+}
+
 func showTextPreview(e fileEntry) bool {
 	if e.IsDir || e.Size > 256*1024 {
 		return false
@@ -373,8 +507,8 @@ func showTextPreview(e fileEntry) bool {
 	if !isTextPreviewExtension(ext) && e.Size > 64*1024 {
 		return false
 	}
-	data, err := os.ReadFile(e.Path)
-	if err != nil {
+	data, ok := readPreviewBytes(e.Path, ext)
+	if !ok {
 		return false
 	}
 	text, ok := decodePreviewText(data)
@@ -423,7 +557,7 @@ func decodePreviewText(data []byte) (string, bool) {
 	if checkLen > 4096 {
 		checkLen = 4096
 	}
-	if strings.Count(string(data[:checkLen]), "\x00") > 0 {
+	if bytes.IndexByte(data[:checkLen], 0) >= 0 {
 		return "", false
 	}
 	if utf8.Valid(data) {

@@ -40,8 +40,13 @@ let isScanning = false;
 let scanSuffix = " (ready)";
 let currentQuery = "";
 let searchTimeout = null;
+let historyTimeout = null;
+let lastRecordedQuery = "";
 let searchSeq = 0;
+let previewSeq = 0;
 let lastIndexCount = -1;
+let scrollRaf = 0;
+let resizeRaf = 0;
 
 // 3. Select DOM Elements
 const elSearchInput = document.getElementById('search-input');
@@ -142,6 +147,28 @@ function updateThemeIcon(isLight) {
     }
 }
 
+// Pencere gizlendiğinde tarama animasyonunu duraklatarak GPU/CPU tüketimini düşür.
+document.addEventListener('visibilitychange', () => {
+    document.body.classList.toggle('window-hidden', document.hidden);
+});
+
+function applyStatusUpdate(data) {
+    if (!data) return;
+    indexedCount = Number(data.count) || 0;
+    isScanning = Boolean(data.scanning);
+    scanSuffix = typeof data.suffix === 'string' ? data.suffix : '';
+    updateStatusBar();
+
+    if (currentQuery.trim().length < 2) {
+        renderListPlaceholder();
+        return;
+    }
+    if (indexedCount !== lastIndexCount) {
+        lastIndexCount = indexedCount;
+        scheduleSearch(currentQuery);
+    }
+}
+
 // 4. Initial Startup Hook
 window.addEventListener('DOMContentLoaded', async () => {
     // Load initial language
@@ -158,29 +185,24 @@ window.addEventListener('DOMContentLoaded', async () => {
     elSearchInput.focus();
     
     // Bind Wails events
-    wailsruntime.EventsOn("status_update", (data) => {
-        indexedCount = data.count;
-        isScanning = data.scanning;
-        scanSuffix = data.suffix;
-        updateStatusBar();
+    wailsruntime.EventsOn("status_update", applyStatusUpdate);
 
-        if (currentQuery.trim().length < 2) {
-            renderListPlaceholder();
-            return;
-        }
-        if (data.count !== lastIndexCount) {
-            lastIndexCount = data.count;
-            scheduleSearch(currentQuery);
-        }
-    });
+    try {
+        const status = await window?.go?.main?.App?.GetStatus?.();
+        if (status) applyStatusUpdate(status);
+    } catch {
+        // non-critical
+    }
 
     wailsruntime.EventsOn("language_changed", (langCode) => {
-        currentLanguage = langCode.toLowerCase() === 'tr' ? 'tr' : 'en';
+        currentLanguage = String(langCode || '').toLowerCase() === 'tr' ? 'tr' : 'en';
         applyTranslations();
         updateLanguageToggleUI();
         updateStatusBar();
         if (currentQuery.trim().length < 2) {
             renderListPlaceholder();
+        } else if (resultsList.length > 0) {
+            renderVisibleRows(true);
         }
     });
 });
@@ -217,19 +239,24 @@ elLangBtn.addEventListener('click', () => {
     SetLanguage(newLang);
 });
 
-// 6. Interactive Toast Notification Utility
+// 6. Interactive Toast Notification Utility (XSS-safe ve en fazla 3 eşzamanlı bildirim)
 function showToast(message, type = 'success') {
+    while (elToastContainer.children.length >= 3) {
+        elToastContainer.firstElementChild.remove();
+    }
     const toast = document.createElement('div');
     toast.className = `toast-notification toast-${type}`;
-    
-    const icon = type === 'success' 
+
+    const icon = type === 'success'
         ? '<svg viewBox="0 0 24 24" class="toast-icon"><path fill="currentColor" d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z"/></svg>'
         : '<svg viewBox="0 0 24 24" class="toast-icon"><path fill="currentColor" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg>';
-        
-    toast.innerHTML = `${icon}<span>${message}</span>`;
+
+    toast.innerHTML = icon;
+    const span = document.createElement('span');
+    span.textContent = String(message ?? '');
+    toast.appendChild(span);
     elToastContainer.appendChild(toast);
-    
-    // Autoremove after slideout
+
     setTimeout(() => {
         toast.classList.add('hide');
         setTimeout(() => toast.remove(), 250);
@@ -289,15 +316,31 @@ elClearSearch.addEventListener('click', () => {
     elSearchInput.focus();
 });
 
+function scheduleHistoryRecord(query) {
+    clearTimeout(historyTimeout);
+    const trimmed = query.trim();
+    if (trimmed.length < 2 || trimmed === lastRecordedQuery) {
+        return;
+    }
+    historyTimeout = setTimeout(() => {
+        if (currentQuery.trim() !== trimmed || trimmed === lastRecordedQuery) {
+            return;
+        }
+        lastRecordedQuery = trimmed;
+        AddHistory(trimmed).then(() => refreshSearchSuggestions()).catch(() => {});
+    }, 1500);
+}
+
 async function performSearch(query) {
     if (query.trim().length < 2) {
+        clearTimeout(historyTimeout);
         resultsList = [];
         selectedIndex = -1;
         renderListPlaceholder();
         updateStatusBar();
         return;
     }
-    
+
     const previousPath = selectedIndex >= 0 && selectedIndex < resultsList.length ? resultsList[selectedIndex].path : "";
     const seq = ++searchSeq;
     try {
@@ -305,7 +348,7 @@ async function performSearch(query) {
         if (seq !== searchSeq) {
             return;
         }
-        resultsList = results;
+        resultsList = Array.isArray(results) ? results : [];
         let keepIndex = -1;
         if (previousPath) {
             keepIndex = resultsList.findIndex((e) => e.path.toLowerCase() === previousPath.toLowerCase());
@@ -313,7 +356,7 @@ async function performSearch(query) {
         selectedIndex = keepIndex >= 0 ? keepIndex : (resultsList.length > 0 ? 0 : -1);
         renderResultsList();
         updateStatusBar();
-        AddHistory(query).then(() => refreshSearchSuggestions()).catch(() => {});
+        scheduleHistoryRecord(query);
     } catch (err) {
         console.error("Search error:", err);
     }
@@ -321,11 +364,13 @@ async function performSearch(query) {
 
 async function refreshSearchSuggestions() {
     try {
-        const [history, saved] = await Promise.all([GetHistory(), GetSavedSearches()]);
+        const [rawHistory, rawSaved] = await Promise.all([GetHistory(), GetSavedSearches()]);
+        const history = Array.isArray(rawHistory) ? rawHistory : [];
+        const saved = Array.isArray(rawSaved) ? rawSaved : [];
         const items = [];
         const seen = new Set();
         for (const query of [...saved, ...history]) {
-            const key = query.toLowerCase();
+            const key = String(query).toLowerCase();
             if (key && !seen.has(key)) {
                 seen.add(key);
                 items.push(query);
@@ -346,8 +391,9 @@ async function toggleSavedCurrentSearch() {
     if (query.length < 2) {
         return;
     }
-    const saved = await ToggleSavedSearch(query);
-    const isSaved = saved.some((q) => q.toLowerCase() === query.toLowerCase());
+    const rawSaved = await ToggleSavedSearch(query);
+    const saved = Array.isArray(rawSaved) ? rawSaved : [];
+    const isSaved = saved.some((q) => String(q).toLowerCase() === query.toLowerCase());
     const t = i18n[currentLanguage];
     showToast(isSaved ? t.SearchSaved : t.SearchUnsaved);
     refreshSearchSuggestions();
@@ -362,13 +408,14 @@ function renderListPlaceholder() {
     resultsWindow = null;
     renderedStart = -1;
     renderedEnd = -1;
-    
-    elResultsList.innerHTML = `
-        <div class="results-placeholder">
-            <svg viewBox="0 0 24 24" class="pulse-icon"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-            <p>${t.StatusMinChars.replace('{count}', countFormatted).replace('{suffix}', scanSuffix)}</p>
-        </div>
-    `;
+
+    const placeholder = document.createElement('div');
+    placeholder.className = 'results-placeholder';
+    placeholder.innerHTML = '<svg viewBox="0 0 24 24" class="pulse-icon"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>';
+    const p = document.createElement('p');
+    p.textContent = t.StatusMinChars.replace('{count}', countFormatted).replace('{suffix}', scanSuffix);
+    placeholder.appendChild(p);
+    elResultsList.replaceChildren(placeholder);
 }
 
 const ROW_HEIGHT = 38;
@@ -399,8 +446,8 @@ function renderResultsList() {
     windowEl.style.height = `${resultsList.length * ROW_HEIGHT}px`;
     elResultsList.replaceChildren(windowEl);
     resultsWindow = windowEl;
-    renderVisibleRows(true);
     scrollToSelected();
+    renderVisibleRows(true);
 }
 
 function renderVisibleRows(force) {
@@ -460,12 +507,12 @@ function buildResultRow(e, idx) {
 
     row.innerHTML = `
         <div class="col-data name-col">
-            <span class="file-icon-badge ${badgeClass}">${badgeText}</span>
+            <span class="file-icon-badge ${badgeClass}"></span>
             <span class="file-name"></span>
         </div>
         <div class="col-data path-col"></div>
-        <div class="col-data size-col">${sizeFormatted}</div>
-        <div class="col-data modified-col">${dateFormatted}</div>
+        <div class="col-data size-col"></div>
+        <div class="col-data modified-col"></div>
         
         <!-- Floating Inline Hover Action triggers -->
         <div class="row-actions-trigger" style="--wails-draggable:none">
@@ -478,66 +525,118 @@ function buildResultRow(e, idx) {
         </div>
     `;
 
+    row.querySelector('.file-icon-badge').textContent = badgeText;
     const nameEl = row.querySelector('.file-name');
     nameEl.textContent = e.name;
     nameEl.title = e.name;
     const pathEl = row.querySelector('.path-col');
     pathEl.textContent = e.path;
     pathEl.title = e.path;
-
-    // Native OLE drag-out (CF_HDROP) handled by the Go backend
+    row.querySelector('.size-col').textContent = sizeFormatted;
+    row.querySelector('.modified-col').textContent = dateFormatted;
     row.draggable = true;
-    row.addEventListener('dragstart', (ev) => {
-        ev.preventDefault();
-        StartDrag([e.path]).catch(() => {});
-    });
-
-    row.addEventListener('click', () => {
-        selectRow(idx);
-    });
-
-    row.addEventListener('dblclick', () => {
-        OpenFile(e.path);
-    });
-
-    row.querySelector('.quick-open').addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        OpenFile(e.path);
-    });
-
-    row.querySelector('.quick-copy').addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        const msg = await CopyPath(e.path);
-        showToast(msg);
-    });
 
     return row;
 }
 
-elResultsList.addEventListener('scroll', () => renderVisibleRows(false));
+// Satır başına olay dinleyicisi eklemek yerine tek merkezden olay delegasyonu kullan.
+elResultsList.addEventListener('click', async (ev) => {
+    const row = ev.target.closest('.result-row');
+    if (!row) return;
+    const idx = parseInt(row.dataset.index, 10);
+    if (isNaN(idx) || idx < 0 || idx >= resultsList.length) return;
+    const item = resultsList[idx];
+
+    if (ev.target.closest('.quick-open')) {
+        ev.stopPropagation();
+        OpenFile(item.path);
+        return;
+    }
+    if (ev.target.closest('.quick-copy')) {
+        ev.stopPropagation();
+        const msg = await CopyPath(item.path);
+        showToast(msg);
+        return;
+    }
+    selectRow(idx);
+});
+
+elResultsList.addEventListener('dblclick', (ev) => {
+    if (ev.target.closest('.row-actions-trigger')) return;
+    const row = ev.target.closest('.result-row');
+    if (!row) return;
+    const idx = parseInt(row.dataset.index, 10);
+    if (!isNaN(idx) && idx >= 0 && idx < resultsList.length) {
+        OpenFile(resultsList[idx].path);
+    }
+});
+
+elResultsList.addEventListener('dragstart', (ev) => {
+    const row = ev.target.closest('.result-row');
+    if (!row) return;
+    const idx = parseInt(row.dataset.index, 10);
+    if (!isNaN(idx) && idx >= 0 && idx < resultsList.length) {
+        ev.preventDefault();
+        StartDrag([resultsList[idx].path]).catch(() => {});
+    }
+});
+
+elResultsList.addEventListener('scroll', () => {
+    hideContextMenu();
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        renderVisibleRows(false);
+    });
+});
+
 window.addEventListener('resize', () => {
-    renderedStart = -1;
-    renderVisibleRows(true);
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        renderedStart = -1;
+        renderVisibleRows(true);
+    });
 });
 
 function scrollToSelected() {
-    if (selectedIndex < 0) return;
+    if (selectedIndex < 0) return false;
     const top = selectedIndex * ROW_HEIGHT;
     const bottom = top + ROW_HEIGHT;
     const viewTop = elResultsList.scrollTop;
     const viewBottom = viewTop + elResultsList.clientHeight;
     if (top < viewTop) {
         elResultsList.scrollTop = top;
+        return true;
     } else if (bottom > viewBottom) {
         elResultsList.scrollTop = bottom - elResultsList.clientHeight;
+        return true;
     }
+    return false;
 }
 
 function selectRow(idx) {
     if (idx < 0 || idx >= resultsList.length) return;
+    const prevIdx = selectedIndex;
     selectedIndex = idx;
-    scrollToSelected();
-    renderVisibleRows(true);
+    const scrolled = scrollToSelected();
+    if (scrolled) {
+        renderVisibleRows(false);
+    }
+    if (resultsWindow) {
+        if (prevIdx >= 0 && prevIdx !== idx) {
+            const prevEl = resultsWindow.querySelector(`.result-row[data-index="${prevIdx}"]`);
+            if (prevEl) {
+                prevEl.classList.remove('selected');
+                prevEl.setAttribute('aria-selected', 'false');
+            }
+        }
+        const nextEl = resultsWindow.querySelector(`.result-row[data-index="${idx}"]`);
+        if (nextEl) {
+            nextEl.classList.add('selected');
+            nextEl.setAttribute('aria-selected', 'true');
+        }
+    }
 }
 
 // 10. Keydown Bindings for Fluid Keyboard Navigation
@@ -614,6 +713,11 @@ window.addEventListener('keydown', (e) => {
             break;
             
         case 'Escape':
+            if (elContextMenu.style.display === 'block') {
+                hideContextMenu();
+                e.preventDefault();
+                break;
+            }
             // ESC key refocuses input and clears search
             if (document.activeElement === elSearchInput) {
                 elSearchInput.value = "";
@@ -774,7 +878,7 @@ elBtnRefresh.addEventListener('click', () => {
 elBtnInfo.addEventListener('click', async () => {
     const about = await GetAboutMessage();
     elInfoModalTitle.textContent = about.title;
-    elInfoModalText.innerHTML = about.message.replace(/\n/g, '<br/>');
+    elInfoModalText.textContent = about.message;
     if (about.version) {
         document.getElementById('about-version').textContent =
             `${i18n[currentLanguage].VersionLabel} ${about.version} (Wails Edition)`;
@@ -838,7 +942,8 @@ elBtnPreview.addEventListener('click', openPreview);
 async function openPreview() {
     const item = await getSelected();
     if (!item) return;
-    
+
+    const seq = ++previewSeq;
     previewItemPath = item.path;
     elPreviewFileName.textContent = item.name;
     elPreviewFileSize.textContent = formatBytes(item.size);
@@ -853,8 +958,10 @@ async function openPreview() {
     
     try {
         const res = await GetPreview(item.path, item.size, item.name);
+        if (seq !== previewSeq) return;
         elPreviewContentBox.textContent = res.text;
     } catch (err) {
+        if (seq !== previewSeq) return;
         elPreviewContentBox.textContent = `${t.ErrorText}: ${err}`;
     }
 }
@@ -908,10 +1015,11 @@ elBtnPreviewCopy.addEventListener('click', async () => {
 
 // 13. Data Formatting Helpers
 function formatBytes(bytes) {
-    if (bytes === 0) return '0 B';
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
     const k = 1024;
     const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+    if (i === 0) return `${bytes} B`;
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
@@ -970,10 +1078,10 @@ elCtxCopyPath.addEventListener('click', () => {
 
 elCtxDesktop.addEventListener('click', async () => {
     const item = await getSelected();
+    hideContextMenu();
     if (!item) return;
     const msg = await CopyToDesktop(item.path);
     showToast(msg);
-    hideContextMenu();
 });
 
 elCtxExplorer.addEventListener('click', async () => {
@@ -1002,6 +1110,8 @@ document.addEventListener('click', (e) => {
         hideContextMenu();
     }
 });
+
+window.addEventListener('blur', hideContextMenu);
 
 function hideContextMenu() {
     elContextMenu.style.display = 'none';

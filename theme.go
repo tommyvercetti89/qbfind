@@ -57,6 +57,7 @@ const (
 
 var (
 	procCreateSolidBrush      = gdi32.NewProc("CreateSolidBrush")
+	procDeleteObject          = gdi32.NewProc("DeleteObject")
 	procSetTextColor          = gdi32.NewProc("SetTextColor")
 	procSetBkColor            = gdi32.NewProc("SetBkColor")
 	procSetBkMode             = gdi32.NewProc("SetBkMode")
@@ -118,6 +119,18 @@ func initTheme() {
 	darkPressedBrush, _, _ = procCreateSolidBrush.Call(colorDarkPressed)
 }
 
+// cleanupTheme, uygulama kapanışında oluşturulan GDI fırça kaynaklarını serbest bırakır.
+func cleanupTheme() {
+	if darkPanelBrush != 0 {
+		procDeleteObject.Call(darkPanelBrush)
+		darkPanelBrush = 0
+	}
+	if darkPressedBrush != 0 {
+		procDeleteObject.Call(darkPressedBrush)
+		darkPressedBrush = 0
+	}
+}
+
 func initShellIcons() {
 	var info SHFILEINFO
 	ret, _, _ := procSHGetFileInfoW.Call(
@@ -162,6 +175,9 @@ func iconIndexFor(e fileEntry) int32 {
 		result = info.IIcon
 	}
 	iconMu.Lock()
+	if len(iconCache) >= 2048 {
+		clear(iconCache)
+	}
 	iconCache[key] = result
 	iconMu.Unlock()
 	return result
@@ -208,12 +224,13 @@ func drawOwnerButton(dis *DRAWITEMSTRUCT) {
 	procFillRect.Call(dis.HDC, uintptr(unsafe.Pointer(&dis.RcItem)), brush)
 	procSetBkMode.Call(dis.HDC, BKMODE_TRANSPARENT)
 	procSetTextColor.Call(dis.HDC, colorDarkText)
-	text := getWindowText(dis.HwndItem)
-	if text != "" {
+	var buf [64]uint16
+	n, _, _ := procGetWindowText.Call(dis.HwndItem, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n > 0 {
 		procDrawTextW.Call(
 			dis.HDC,
-			uintptr(unsafe.Pointer(utf16Ptr(text))),
-			^uintptr(0),
+			uintptr(unsafe.Pointer(&buf[0])),
+			n,
 			uintptr(unsafe.Pointer(&dis.RcItem)),
 			DT_CENTER|DT_VCENTER|DT_SINGLELINE,
 		)
@@ -263,11 +280,11 @@ func loadTheme() {
 }
 
 func saveTheme() {
-	settings := loadSettings()
-	if darkMode {
-		settings["theme"] = "dark"
-	} else {
-		delete(settings, "theme")
-	}
-	saveSettings(settings)
+	updateSettings(func(settings map[string]string) {
+		if darkMode {
+			settings["theme"] = "dark"
+		} else {
+			delete(settings, "theme")
+		}
+	})
 }

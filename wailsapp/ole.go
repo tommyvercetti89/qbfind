@@ -79,19 +79,26 @@ var dataObjectVtblInst = dataObjectVtbl{
 	EnumDAdvise:        syscall.NewCallback(dataObjectEnumDAdvise),
 }
 
+// doDragFiles, sürükle-bırak işlemi boyunca COM nesnelerini oleKeepAlive içinde tutar ve işlem bitiminde başlangıç referanslarını bırakır.
 func doDragFiles(files []string) {
 	if len(files) == 0 {
 		return
 	}
 	data := &dataObject{lpVtbl: &dataObjectVtblInst, ref: 1, files: append([]string(nil), files...)}
 	source := &dropSource{lpVtbl: &dropSourceVtblInst, ref: 1}
+	dataPtr := uintptr(unsafe.Pointer(data))
+	sourcePtr := uintptr(unsafe.Pointer(source))
+	oleKeepAlive.Store(dataPtr, data)
+	oleKeepAlive.Store(sourcePtr, source)
 	var effect uint32
 	procDoDragDrop.Call(
-		uintptr(unsafe.Pointer(data)),
-		uintptr(unsafe.Pointer(source)),
+		dataPtr,
+		sourcePtr,
 		DROPEFFECT_COPY|DROPEFFECT_MOVE,
 		uintptr(unsafe.Pointer(&effect)),
 	)
+	dataObjectRelease(dataPtr)
+	dropSourceRelease(sourcePtr)
 	runtimeKeepAlive(data)
 	runtimeKeepAlive(source)
 }
@@ -120,6 +127,12 @@ func dataObjectRelease(this uintptr) uintptr {
 	defer callbackGuard("dataObjectRelease")
 	obj := (*dataObject)(unsafe.Pointer(this))
 	n := atomic.AddInt32(&obj.ref, -1)
+	if n <= 0 {
+		oleKeepAlive.Delete(this)
+		if n < 0 {
+			return 0
+		}
+	}
 	return uintptr(n)
 }
 
@@ -262,7 +275,14 @@ func dropSourceAddRef(this uintptr) uintptr {
 func dropSourceRelease(this uintptr) uintptr {
 	defer callbackGuard("dropSourceRelease")
 	src := (*dropSource)(unsafe.Pointer(this))
-	return uintptr(atomic.AddInt32(&src.ref, -1))
+	n := atomic.AddInt32(&src.ref, -1)
+	if n <= 0 {
+		oleKeepAlive.Delete(this)
+		if n < 0 {
+			return 0
+		}
+	}
+	return uintptr(n)
 }
 
 func dropSourceQueryContinueDrag(this uintptr, escapePressed uintptr, keyState uintptr) uintptr {
@@ -350,6 +370,9 @@ func enumFormatRelease(this uintptr) uintptr {
 	n := atomic.AddInt32(&enum.ref, -1)
 	if n <= 0 {
 		oleKeepAlive.Delete(this)
+		if n < 0 {
+			return 0
+		}
 	}
 	return uintptr(n)
 }
@@ -422,7 +445,7 @@ func createHDrop(files []string) uintptr {
 	df := (*DROPFILES)(unsafe.Pointer(p))
 	df.PFiles = uint32(headerSize)
 	df.FWide = 1
-	dst := (*[1 << 28]uint16)(unsafe.Pointer(p + headerSize))[:len(encoded):len(encoded)]
+	dst := unsafe.Slice((*uint16)(unsafe.Pointer(p+headerSize)), len(encoded))
 	copy(dst, encoded)
 	procGlobalUnlock.Call(h)
 	return h

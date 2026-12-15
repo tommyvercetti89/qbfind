@@ -25,13 +25,16 @@ cd frontend
 npm install
 npm run build
 cd ..
-go build .
+go build -trimpath -tags desktop,production -ldflags "-s -w -H windowsgui -X main.AppVersion=2.0.0" -o QBFind_Premium.exe .
 ```
 
 ## Quality Checks
 
 ```powershell
 go vet -unsafeptr=false ./...
+go test ./...
+go test -run=^$ -bench=. -benchtime=1x ./...
+npm --prefix frontend run test:i18n
 ```
 
 `-unsafeptr=false` is intentional: the Win32 interop layer converts callback `uintptr` arguments back into `unsafe.Pointer` at the point of use (see the root `CONTRIBUTING.md` for the rationale). All other `go vet` analyzers stay enabled.

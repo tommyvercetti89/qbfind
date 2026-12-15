@@ -4,7 +4,9 @@ package main
 
 import (
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -42,22 +44,104 @@ func findResultIndex(path string) (int, bool) {
 	return 0, false
 }
 
+// copyUTF16ToBuf, Win32 SysListView32 tarafından sağlanan arabelleğe yığın üzerinde sıfır tahsisatla UTF-16 metin yazar.
+func copyUTF16ToBuf(dst *uint16, maxLen int32, s string) {
+	if dst == nil || maxLen <= 0 {
+		return
+	}
+	buf := unsafe.Slice(dst, int(maxLen))
+	limit := len(buf) - 1
+	if limit <= 0 {
+		buf[0] = 0
+		return
+	}
+
+	asciiOnly := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			asciiOnly = false
+			break
+		}
+	}
+	if asciiOnly {
+		n := len(s)
+		if n > limit {
+			n = limit
+		}
+		for i := 0; i < n; i++ {
+			buf[i] = uint16(s[i])
+		}
+		buf[n] = 0
+		return
+	}
+
+	i := 0
+	for _, r := range s {
+		if r <= 0xFFFF {
+			if i+1 > limit {
+				break
+			}
+			buf[i] = uint16(r)
+			i++
+		} else {
+			if i+2 > limit {
+				break
+			}
+			r1, r2 := utf16.EncodeRune(r)
+			buf[i] = uint16(r1)
+			buf[i+1] = uint16(r2)
+			i += 2
+		}
+	}
+	buf[i] = 0
+}
+
+// appendEntrySize, dosya boyutunu verilen bayt dilimine biçimlendirir (sıfır heap tahsisatı).
+func appendEntrySize(dst []byte, e fileEntry) []byte {
+	if e.IsDir {
+		if getLanguage() == langTurkish {
+			return append(dst, "<KLASÖR>"...)
+		}
+		return append(dst, "<DIR>"...)
+	}
+	if e.Size < 1024 {
+		dst = strconv.AppendInt(dst, e.Size, 10)
+		return append(dst, " B"...)
+	}
+	size := float64(e.Size)
+	units := [5]string{" B", " KB", " MB", " GB", " TB"}
+	i := 0
+	for size >= 1024 && i < len(units)-1 {
+		size /= 1024
+		i++
+	}
+	dst = strconv.AppendFloat(dst, size, 'f', 1, 64)
+	return append(dst, units[i]...)
+}
+
+// fillListDisplayInfo, sanal ListView boyama çağrılarına doğrudan Win32 arabelleğine yazarak yanıt verir.
 func fillListDisplayInfo(info *NMLVDISPINFO) {
 	idx := int(info.Item.IItem)
 	if idx < 0 || idx >= len(app.results) {
 		return
 	}
 	e := app.results[idx]
-	switch info.Item.ISubItem {
-	case 0:
-		info.Item.PszText = utf16Ptr(e.Name)
+	if info.Item.Mask&LVIF_TEXT != 0 && info.Item.PszText != nil && info.Item.CchTextMax > 0 {
+		switch info.Item.ISubItem {
+		case 0:
+			copyUTF16ToBuf(info.Item.PszText, info.Item.CchTextMax, e.Name)
+		case 1:
+			copyUTF16ToBuf(info.Item.PszText, info.Item.CchTextMax, e.Path)
+		case 2:
+			var buf [32]byte
+			copyUTF16ToBuf(info.Item.PszText, info.Item.CchTextMax, string(appendEntrySize(buf[:0], e)))
+		case 3:
+			var buf [24]byte
+			copyUTF16ToBuf(info.Item.PszText, info.Item.CchTextMax, string(e.ModTime.AppendFormat(buf[:0], "2006-01-02 15:04")))
+		}
+	}
+	if info.Item.ISubItem == 0 && info.Item.Mask&LVIF_IMAGE != 0 {
 		info.Item.IImage = iconIndexFor(e)
-	case 1:
-		info.Item.PszText = utf16Ptr(e.Path)
-	case 2:
-		info.Item.PszText = utf16Ptr(formatEntrySize(e))
-	case 3:
-		info.Item.PszText = utf16Ptr(e.ModTime.Format("2006-01-02 15:04"))
 	}
 }
 

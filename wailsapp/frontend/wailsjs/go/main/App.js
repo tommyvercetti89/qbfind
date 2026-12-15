@@ -58,6 +58,10 @@ export function GetSavedSearches() {
   return window['go']['main']['App']['GetSavedSearches']();
 }
 
+export function GetStatus() {
+  return window['go']['main']['App']['GetStatus']();
+}
+
 export function OpenFile(arg1) {
   return window['go']['main']['App']['OpenFile'](arg1);
 }

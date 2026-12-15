@@ -7,12 +7,47 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
 
+var settingsMu sync.Mutex
+
+// getLanguage, yapılandırma kilidi altında geçerli arayüz dilini döndürür.
+func getLanguage() string {
+	configMu.RLock()
+	lang := app.language
+	configMu.RUnlock()
+	if lang == langTurkish {
+		return langTurkish
+	}
+	return langEnglish
+}
+
+// getExcludeSegments, hariç tutulan klasör desenlerinin güvenli bir kopyasını döndürür.
+func getExcludeSegments() []string {
+	configMu.RLock()
+	out := append([]string(nil), excludeSegments...)
+	configMu.RUnlock()
+	return out
+}
+
+// getSelectedDrives, taranacak sürücü harflerinin güvenli bir kopyasını döndürür.
+func getSelectedDrives() []string {
+	configMu.RLock()
+	out := append([]string(nil), selectedDrives...)
+	configMu.RUnlock()
+	return out
+}
+
+// currentFilterCacheKeys, önbellek geçerlilik denetimi için normalize edilmiş hariç tutma ve sürücü anahtarlarını döndürür.
+func currentFilterCacheKeys() (string, string) {
+	return strings.Join(getExcludeSegments(), ";"), strings.Join(getSelectedDrives(), ";")
+}
+
 func ui() uiStrings {
-	if app.language == langTurkish {
+	if getLanguage() == langTurkish {
 		return turkishUI
 	}
 	return englishUI
@@ -43,10 +78,13 @@ func setLanguage(language string) {
 	if language != langTurkish {
 		language = langEnglish
 	}
+	configMu.Lock()
 	if app.language == language {
+		configMu.Unlock()
 		return
 	}
 	app.language = language
+	configMu.Unlock()
 	saveLanguage(language)
 	updateLanguageUI()
 }
@@ -82,7 +120,14 @@ func updateLanguageUI() {
 	}
 }
 
+// loadSettings, settings.txt dosyasını eşzamanlılık güvenli biçimde okur ve anahtar-değer eşlemesi döndürür.
 func loadSettings() map[string]string {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return loadSettingsLocked()
+}
+
+func loadSettingsLocked() map[string]string {
 	out := make(map[string]string)
 	path := configPath()
 	if path == "" {
@@ -108,7 +153,26 @@ func loadSettings() map[string]string {
 	return out
 }
 
+func sanitizeSettingValue(key, value string) string {
+	if key == "exclude" {
+		value = strings.ReplaceAll(value, "\r\n", ";")
+		value = strings.ReplaceAll(value, "\n", ";")
+		value = strings.ReplaceAll(value, "\r", ";")
+		return strings.TrimSpace(value)
+	}
+	value = strings.ReplaceAll(value, "\r", "")
+	value = strings.ReplaceAll(value, "\n", "")
+	return strings.TrimSpace(value)
+}
+
+// saveSettings, ayarları satır enjeksiyonuna karşı temizleyerek geçici dosya üzerinden atomik biçimde kaydeder.
 func saveSettings(settings map[string]string) {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	saveSettingsLocked(settings)
+}
+
+func saveSettingsLocked(settings map[string]string) {
 	path := configPath()
 	if path == "" {
 		return
@@ -117,12 +181,30 @@ func saveSettings(settings map[string]string) {
 		return
 	}
 	var b strings.Builder
-	for _, key := range []string{"language", "exclude", "drives", "history", "saved"} {
-		if value, ok := settings[key]; ok && value != "" {
-			fmt.Fprintf(&b, "%s=%s\n", key, value)
+	for _, key := range []string{"language", "theme", "exclude", "drives", "history", "saved"} {
+		if value, ok := settings[key]; ok {
+			clean := sanitizeSettingValue(key, value)
+			if clean != "" {
+				fmt.Fprintf(&b, "%s=%s\n", key, clean)
+			}
 		}
 	}
-	_ = os.WriteFile(path, []byte(b.String()), 0600)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0600); err != nil {
+		return
+	}
+	_ = os.Remove(path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func updateSettings(fn func(map[string]string)) {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	settings := loadSettingsLocked()
+	fn(settings)
+	saveSettingsLocked(settings)
 }
 
 func loadLanguage() string {
@@ -133,12 +215,13 @@ func loadLanguage() string {
 }
 
 func saveLanguage(language string) {
-	settings := loadSettings()
-	settings["language"] = language
-	saveSettings(settings)
+	updateSettings(func(settings map[string]string) {
+		settings["language"] = language
+	})
 }
 
 func parseExclusions(raw string) []string {
+	raw = sanitizeSettingValue("exclude", raw)
 	var out []string
 	for _, part := range strings.Split(raw, ";") {
 		part = strings.TrimSpace(part)
@@ -155,10 +238,14 @@ func loadExclusions() []string {
 }
 
 func setExclusions(raw string) {
-	settings := loadSettings()
-	settings["exclude"] = raw
-	saveSettings(settings)
-	excludeSegments = parseExclusions(raw)
+	clean := sanitizeSettingValue("exclude", raw)
+	updateSettings(func(settings map[string]string) {
+		settings["exclude"] = clean
+	})
+	parsed := parseExclusions(clean)
+	configMu.Lock()
+	excludeSegments = parsed
+	configMu.Unlock()
 }
 
 func parseDrives(raw string) []string {
@@ -184,10 +271,14 @@ func loadDrives() []string {
 }
 
 func setDrives(raw string) {
-	settings := loadSettings()
-	settings["drives"] = raw
-	saveSettings(settings)
-	selectedDrives = parseDrives(raw)
+	clean := sanitizeSettingValue("drives", raw)
+	updateSettings(func(settings map[string]string) {
+		settings["drives"] = clean
+	})
+	parsed := parseDrives(clean)
+	configMu.Lock()
+	selectedDrives = parsed
+	configMu.Unlock()
 }
 
 const listSeparator = "|||"
@@ -208,9 +299,9 @@ func loadList(key string) []string {
 }
 
 func saveList(key string, values []string) {
-	settings := loadSettings()
-	settings[key] = strings.Join(values, listSeparator)
-	saveSettings(settings)
+	updateSettings(func(settings map[string]string) {
+		settings[key] = strings.Join(values, listSeparator)
+	})
 }
 
 func loadHistory() []string {

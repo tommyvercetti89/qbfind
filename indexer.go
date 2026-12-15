@@ -3,29 +3,47 @@
 package main
 
 import (
+	"bufio"
 	"compress/gzip"
 	"encoding/gob"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
 )
 
-const indexCacheVersion = 1
+const (
+	indexCacheVersion = 2
+	maxCacheReadBytes = 512 << 20 // 512 MiB gzip bomb koruması
+	scanBatchSize     = 2048
+)
+
+type cachedEntry struct {
+	Path    string
+	Size    int64
+	ModUnix int64
+	IsDir   bool
+}
 
 type indexCacheFile struct {
 	Version int
 	Saved   time.Time
-	Entries []fileEntry
+	Exclude string
+	Drives  string
+	Entries []cachedEntry
 }
 
+// indexCachePath, kullanıcının AppData dizini altındaki önbellek dosyasının yolunu döndürür.
 func indexCachePath() string {
 	base := os.Getenv("APPDATA")
 	if base == "" {
@@ -39,6 +57,7 @@ func indexCachePath() string {
 	return filepath.Join(base, "QBFind", "index.cache.gz")
 }
 
+// saveIndexCache, dizin girdilerini sıkıştırılmış kompakt ikili önbellek dosyasına atomik olarak yazar.
 func saveIndexCache(entries []fileEntry) {
 	path := indexCachePath()
 	if path == "" || len(entries) == 0 {
@@ -50,9 +69,31 @@ func saveIndexCache(entries []fileEntry) {
 	if err != nil {
 		return
 	}
-	gz := gzip.NewWriter(f)
-	err = gob.NewEncoder(gz).Encode(indexCacheFile{Version: indexCacheVersion, Saved: time.Now(), Entries: entries})
-	if cerr := gz.Close(); err == nil {
+	excludeKey, drivesKey := currentFilterCacheKeys()
+	compact := make([]cachedEntry, len(entries))
+	for i, e := range entries {
+		compact[i] = cachedEntry{
+			Path:    e.Path,
+			Size:    e.Size,
+			ModUnix: e.ModTime.Unix(),
+			IsDir:   e.IsDir,
+		}
+	}
+	bw := bufio.NewWriterSize(f, 64*1024)
+	gz, err := gzip.NewWriterLevel(bw, gzip.BestSpeed)
+	if err == nil {
+		err = gob.NewEncoder(gz).Encode(indexCacheFile{
+			Version: indexCacheVersion,
+			Saved:   time.Now(),
+			Exclude: excludeKey,
+			Drives:  drivesKey,
+			Entries: compact,
+		})
+		if cerr := gz.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if cerr := bw.Flush(); err == nil {
 		err = cerr
 	}
 	if cerr := f.Close(); err == nil {
@@ -68,6 +109,7 @@ func saveIndexCache(entries []fileEntry) {
 	}
 }
 
+// loadIndexCache, geçerli sürüm ve filtre ayarlarıyla eşleşen önbellek dosyasını okur ve bellek içi dizini oluşturur.
 func loadIndexCache() ([]fileEntry, bool) {
 	path := indexCachePath()
 	if path == "" {
@@ -78,13 +120,14 @@ func loadIndexCache() ([]fileEntry, bool) {
 		return nil, false
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	br := bufio.NewReaderSize(f, 64*1024)
+	gz, err := gzip.NewReader(br)
 	if err != nil {
 		return nil, false
 	}
 	defer gz.Close()
 	var cache indexCacheFile
-	if err := gob.NewDecoder(gz).Decode(&cache); err != nil {
+	if err := gob.NewDecoder(io.LimitReader(gz, maxCacheReadBytes)).Decode(&cache); err != nil {
 		return nil, false
 	}
 	if cache.Version != indexCacheVersion || len(cache.Entries) == 0 {
@@ -93,30 +136,57 @@ func loadIndexCache() ([]fileEntry, bool) {
 	if time.Since(cache.Saved) > 30*24*time.Hour {
 		return nil, false
 	}
-	return cache.Entries, true
+	excludeKey, drivesKey := currentFilterCacheKeys()
+	if cache.Exclude != excludeKey || cache.Drives != drivesKey {
+		return nil, false
+	}
+	entries := make([]fileEntry, len(cache.Entries))
+	for i, ce := range cache.Entries {
+		entries[i] = makeEntryFromCached(ce.Path, ce.Size, time.Unix(ce.ModUnix, 0), ce.IsDir)
+	}
+	return entries, true
 }
 
+// initIndexing, varsa geçerli önbelleği pencereyi bloklamadan yükler; yoksa tam sistem taraması başlatır.
 func initIndexing() {
+	startScan := atomic.LoadInt64(&scanID)
 	if entries, ok := loadIndexCache(); ok {
+		if atomic.LoadInt64(&scanID) != startScan {
+			return
+		}
 		app.mu.Lock()
+		if atomic.LoadInt64(&scanID) != startScan {
+			app.mu.Unlock()
+			return
+		}
 		app.entries = entries
 		app.mu.Unlock()
 		atomic.StoreInt64(&indexedCount, int64(len(entries)))
 		atomic.StoreInt32(&scanning, 0)
 		logf("index cache loaded: %d entries", len(entries))
+		drives := getSelectedDrives()
 		var candidates []string
 		for _, root := range commonScanRoots() {
-			if driveAllowed(root) {
+			if driveAllowedList(root, drives) {
 				candidates = append(candidates, root)
 			}
 		}
-		watchRoots = uniquePhysicalDirs(candidates)
-		startWatchers()
+		roots := uniquePhysicalDirs(candidates)
+		watchMu.Lock()
+		watchRoots = roots
+		watchMu.Unlock()
+		if atomic.LoadInt64(&scanID) == startScan {
+			startWatchers()
+		}
+		debug.FreeOSMemory()
 		return
 	}
-	startIndexing(true)
+	if atomic.LoadInt64(&scanID) == startScan {
+		startIndexing(true)
+	}
 }
 
+// startIndexing, canlı izleyicileri durdurup yeni bir arka plan taraması başlatır.
 func startIndexing(reset bool) {
 	stopWatchers()
 	id := atomic.AddInt64(&scanID, 1)
@@ -126,11 +196,12 @@ func startIndexing(reset bool) {
 		app.entries = nil
 		app.mu.Unlock()
 		atomic.StoreInt64(&indexedCount, 0)
-		app.lastIndexedShown = 0
+		atomic.StoreInt64(&app.lastIndexedShown, 0)
 	}
 	go scanComputer(id)
 }
 
+// scanComputer, sistem sürücülerini ve öncelikli kullanıcı klasörlerini düşük CPU yüküyle paralel olarak tarar.
 func scanComputer(id int64) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -138,19 +209,23 @@ func scanComputer(id int64) {
 			atomic.StoreInt32(&scanning, 0)
 		}
 	}()
-	roots := logicalDrives()
+	excludes := getExcludeSegments()
+	drives := getSelectedDrives()
+	roots := logicalDrives(drives)
 	if len(roots) == 0 {
 		atomic.StoreInt32(&scanning, 0)
 		return
 	}
 	var candidates []string
 	for _, root := range commonScanRoots() {
-		if driveAllowed(root) {
+		if driveAllowedList(root, drives) {
 			candidates = append(candidates, root)
 		}
 	}
 	quickRoots := uniquePhysicalDirs(candidates)
+	watchMu.Lock()
 	watchRoots = quickRoots
+	watchMu.Unlock()
 	quickRootSet := make(map[string]struct{}, len(candidates))
 	for _, root := range candidates {
 		quickRootSet[pathKey(root)] = struct{}{}
@@ -159,28 +234,35 @@ func scanComputer(id int64) {
 	tasks := make(chan string, 256)
 	var taskWG sync.WaitGroup
 	var workerWG sync.WaitGroup
-	workers := runtime.NumCPU() * 2
+	workers := runtime.NumCPU() / 2
 	if workers < 2 {
 		workers = 2
 	}
-	if workers > 16 {
-		workers = 16
+	if workers > 4 {
+		workers = 4
 	}
 
 	for i := 0; i < workers; i++ {
 		workerWG.Add(1)
 		go func() {
 			defer workerWG.Done()
-			batch := make([]fileEntry, 0, 512)
+			defer func() {
+				if r := recover(); r != nil {
+					logPanic("scanWorker", r)
+				}
+			}()
+			batch := make([]fileEntry, 0, scanBatchSize)
 			for root := range tasks {
-				walkTree(id, root, &batch, quickRootSet)
-				flushBatch(id, &batch)
-				taskWG.Done()
+				func() {
+					defer taskWG.Done()
+					walkTree(id, root, &batch, quickRootSet, excludes)
+					flushBatch(id, &batch)
+				}()
 			}
 		}()
 	}
 
-	rootBatch := make([]fileEntry, 0, 256)
+	rootBatch := make([]fileEntry, 0, scanBatchSize)
 	for _, root := range quickRoots {
 		if atomic.LoadInt64(&scanID) != id {
 			break
@@ -192,7 +274,7 @@ func scanComputer(id int64) {
 		if atomic.LoadInt64(&scanID) != id {
 			break
 		}
-		enqueueRoot(id, root, tasks, &taskWG, &rootBatch)
+		enqueueRoot(id, root, tasks, &taskWG, &rootBatch, excludes)
 		flushBatch(id, &rootBatch)
 	}
 
@@ -201,17 +283,32 @@ func scanComputer(id int64) {
 	workerWG.Wait()
 
 	if atomic.LoadInt64(&scanID) == id {
+		shrinkMasterEntries()
 		atomic.StoreInt32(&scanning, 0)
 		app.mu.RLock()
-		entries := app.entries
+		n := len(app.entries)
+		saveIndexCache(app.entries)
 		app.mu.RUnlock()
-		saveIndexCache(entries)
-		logf("scan %d complete: %d entries", id, len(entries))
+		logf("scan %d complete: %d entries", id, n)
 		startWatchers()
+		debug.FreeOSMemory()
 	}
 }
 
-func enqueueRoot(id int64, root string, tasks chan<- string, taskWG *sync.WaitGroup, batch *[]fileEntry) {
+// shrinkMasterEntries, tarama sonunda dilim kapasitesindeki fazla bellek boşluğunu geri kazanır.
+func shrinkMasterEntries() {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	n := len(app.entries)
+	if cap(app.entries) > n+n/8+1024 {
+		shrunk := make([]fileEntry, n)
+		copy(shrunk, app.entries)
+		app.entries = shrunk
+	}
+}
+
+// enqueueRoot, sürücü kökündeki girişleri toplar ve alt klasörleri iş kuyruğuna ekler.
+func enqueueRoot(id int64, root string, tasks chan<- string, taskWG *sync.WaitGroup, batch *[]fileEntry, excludes []string) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
@@ -220,7 +317,7 @@ func enqueueRoot(id int64, root string, tasks chan<- string, taskWG *sync.WaitGr
 		if atomic.LoadInt64(&scanID) != id {
 			return
 		}
-		if isExcludedName(de.Name()) {
+		if isExcludedName(de.Name(), excludes) {
 			continue
 		}
 		info, err := de.Info()
@@ -230,7 +327,7 @@ func enqueueRoot(id int64, root string, tasks chan<- string, taskWG *sync.WaitGr
 		full := filepath.Join(root, de.Name())
 		isDir := info.IsDir()
 		*batch = append(*batch, makeEntry(full, de.Name(), info, isDir))
-		if len(*batch) >= 512 {
+		if len(*batch) >= scanBatchSize {
 			flushBatch(id, batch)
 		}
 		if isDir && !isReparse(info) {
@@ -240,19 +337,20 @@ func enqueueRoot(id int64, root string, tasks chan<- string, taskWG *sync.WaitGr
 	}
 }
 
-func walkTree(id int64, root string, batch *[]fileEntry, quickRootSet map[string]struct{}) {
-	if isExcludedName(filepath.Base(root)) {
+// walkTree, verilen kök klasörün alt ağacını yinelemeli yığınla tarar ve hariç tutulan klasörleri atlar.
+func walkTree(id int64, root string, batch *[]fileEntry, quickRootSet map[string]struct{}, excludes []string) {
+	if isExcludedName(filepath.Base(root), excludes) {
 		return
 	}
 	stack := []string{root}
-	rootKey := pathKey(root)
+	rootKeyStr := pathKey(root)
 	for len(stack) > 0 {
 		if atomic.LoadInt64(&scanID) != id {
 			return
 		}
 		dir := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if key := pathKey(dir); key != rootKey {
+		if key := pathKey(dir); key != rootKeyStr {
 			if _, ok := quickRootSet[key]; ok {
 				continue
 			}
@@ -266,7 +364,7 @@ func walkTree(id int64, root string, batch *[]fileEntry, quickRootSet map[string
 			if atomic.LoadInt64(&scanID) != id {
 				return
 			}
-			if isExcludedName(de.Name()) {
+			if isExcludedName(de.Name(), excludes) {
 				continue
 			}
 			info, err := de.Info()
@@ -276,7 +374,7 @@ func walkTree(id int64, root string, batch *[]fileEntry, quickRootSet map[string
 			full := filepath.Join(dir, de.Name())
 			isDir := info.IsDir()
 			*batch = append(*batch, makeEntry(full, de.Name(), info, isDir))
-			if len(*batch) >= 512 {
+			if len(*batch) >= scanBatchSize {
 				flushBatch(id, batch)
 			}
 			if isDir && !isReparse(info) {
@@ -286,19 +384,74 @@ func walkTree(id int64, root string, batch *[]fileEntry, quickRootSet map[string
 	}
 }
 
+// baseNameSlice, yeni string tahsis etmeden dosya yolundan dosya adını alt dilim olarak çıkarır.
+func baseNameSlice(path string) string {
+	idx := strings.LastIndexByte(path, '\\')
+	if idx >= 0 && idx+1 < len(path) {
+		return path[idx+1:]
+	}
+	return filepath.Base(path)
+}
+
+// lowerBaseName, önceden katlanmış LowerPath içinden küçük harfli dosya adını alt dilim olarak türetir.
+func lowerBaseName(lowerPath, name string) string {
+	idx := strings.LastIndexByte(lowerPath, '\\')
+	if idx >= 0 && idx+1 < len(lowerPath) {
+		return lowerPath[idx+1:]
+	}
+	return searchFold(name)
+}
+
+// lowerExtension, ek tahsisat yapmadan küçük harfli dosya adından uzantıyı alt dilim olarak çıkarır.
+func lowerExtension(lowerName string) string {
+	for i := len(lowerName) - 1; i >= 0; i-- {
+		if lowerName[i] == '.' {
+			return lowerName[i:]
+		}
+		if lowerName[i] == '\\' || lowerName[i] == '/' {
+			break
+		}
+	}
+	return ""
+}
+
+// makeEntry, dosya bilgisinden yinelenen dize tahsisatı yapmadan fileEntry oluşturur.
 func makeEntry(path string, name string, info fs.FileInfo, isDir bool) fileEntry {
+	if len(name) > 0 && len(path) >= len(name) && path[len(path)-len(name):] == name {
+		name = path[len(path)-len(name):]
+	}
 	lowerPath := searchFold(path)
-	lowerExt := searchFold(filepath.Ext(name))
+	lowerName := lowerBaseName(lowerPath, name)
+	lowerExt := lowerExtension(lowerName)
 	return fileEntry{
 		Path:      path,
 		Name:      name,
 		LowerPath: lowerPath,
-		LowerName: searchFold(name),
+		LowerName: lowerName,
 		LowerExt:  lowerExt,
 		Size:      info.Size(),
 		ModTime:   info.ModTime(),
 		IsDir:     isDir,
-		Priority:  entryPriority(path),
+		Priority:  entryPriorityFromLower(lowerPath),
+	}
+}
+
+// makeEntryFromCached, önbellekten yüklenen ham kayıttan tüm arama alanlarını türeterek fileEntry oluşturur.
+func makeEntryFromCached(path string, size int64, modTime time.Time, isDir bool) fileEntry {
+	name := baseNameSlice(path)
+	lowerPath := searchFold(path)
+	lowerName := lowerBaseName(lowerPath, name)
+	lowerExt := lowerExtension(lowerName)
+	return fileEntry{
+		Path:      path,
+		Name:      name,
+		LowerPath: lowerPath,
+		LowerName: lowerName,
+		LowerExt:  lowerExt,
+		Size:      size,
+		ModTime:   modTime,
+		IsDir:     isDir,
+		Priority:  entryPriorityFromLower(lowerPath),
 	}
 }
 
@@ -314,7 +467,7 @@ func flushBatch(id int64, batch *[]fileEntry) {
 	*batch = (*batch)[:0]
 }
 
-func logicalDrives() []string {
+func logicalDrives(drives []string) []string {
 	mask, _, _ := procGetLogicalDrives.Call()
 	var roots []string
 	for i := 0; i < 26; i++ {
@@ -322,7 +475,7 @@ func logicalDrives() []string {
 			continue
 		}
 		root := fmt.Sprintf("%c:\\", 'A'+rune(i))
-		if !driveAllowed(root) {
+		if !driveAllowedList(root, drives) {
 			continue
 		}
 		typ, _, _ := procGetDriveType.Call(uintptr(unsafePointer(utf16Ptr(root))))
@@ -337,11 +490,15 @@ func logicalDrives() []string {
 }
 
 func driveAllowed(root string) bool {
-	if len(selectedDrives) == 0 || len(root) == 0 {
+	return driveAllowedList(root, getSelectedDrives())
+}
+
+func driveAllowedList(root string, drives []string) bool {
+	if len(drives) == 0 || len(root) == 0 {
 		return true
 	}
 	letter := strings.ToUpper(string(root[0]))
-	for _, drive := range selectedDrives {
+	for _, drive := range drives {
 		if drive == letter {
 			return true
 		}
@@ -472,38 +629,66 @@ func existingDirs(paths []string) []string {
 	return out
 }
 
-func existingPathKeys(paths []string) []string {
+type rootKey struct {
+	exact  string
+	prefix string
+}
+
+var defaultNoisySegments = [...]string{
+	`\windows\`,
+	`\program files\`,
+	`\program files (x86)\`,
+	`\programdata\`,
+	`\appdata\`,
+	`\node_modules\`,
+	`\.git\`,
+	`\system volume information\`,
+	`\$recycle.bin\`,
+}
+
+func buildRootKeys(paths []string) []rootKey {
 	dirs := existingDirs(paths)
-	keys := make([]string, 0, len(dirs))
+	keys := make([]rootKey, 0, len(dirs))
 	for _, dir := range dirs {
-		keys = append(keys, pathKey(dir))
+		exact := searchFold(filepath.Clean(dir))
+		if exact == "" {
+			continue
+		}
+		prefix := exact
+		if !strings.HasSuffix(prefix, `\`) && !strings.HasSuffix(prefix, `/`) {
+			prefix += `\`
+		}
+		keys = append(keys, rootKey{exact: exact, prefix: prefix})
 	}
 	return keys
 }
 
 func entryPriority(path string) int {
-	key := pathKey(path)
-	if key == "" {
+	return entryPriorityFromLower(searchFold(filepath.Clean(path)))
+}
+
+func entryPriorityFromLower(lowerPath string) int {
+	if lowerPath == "" {
 		return 3
 	}
-	if isUnderAnyKey(key, priorityRootKeys) {
+	if isUnderAnyRootKey(lowerPath, priorityRootKeys) {
 		return 0
 	}
-	if isUnderAnyKey(key, noisyRootKeys) || hasNoisySegment(key) {
+	if isUnderAnyRootKey(lowerPath, noisyRootKeys) || hasNoisySegment(lowerPath) {
 		return 5
 	}
-	if isUnderAnyKey(key, userRootKeys) {
+	if isUnderAnyRootKey(lowerPath, userRootKeys) {
 		return 1
 	}
 	return 3
 }
 
-func isExcludedName(name string) bool {
-	if len(excludeSegments) == 0 {
+func isExcludedName(name string, excludes []string) bool {
+	if len(excludes) == 0 {
 		return false
 	}
 	folded := searchFold(name)
-	for _, pattern := range excludeSegments {
+	for _, pattern := range excludes {
 		if folded == pattern {
 			return true
 		}
@@ -516,19 +701,26 @@ func isExcludedName(name string) bool {
 	return false
 }
 
-func hasNoisySegment(key string) bool {
-	noisySegments := []string{
-		`\windows\`,
-		`\program files\`,
-		`\program files (x86)\`,
-		`\programdata\`,
-		`\appdata\`,
-		`\node_modules\`,
-		`\.git\`,
-		`\system volume information\`,
-		`\$recycle.bin\`,
+func isExcludedRelPath(rel string, excludes []string) bool {
+	if len(excludes) == 0 || rel == "" {
+		return false
 	}
-	for _, segment := range noisySegments {
+	start := 0
+	for i := 0; i <= len(rel); i++ {
+		if i == len(rel) || rel[i] == '\\' || rel[i] == '/' {
+			if i > start {
+				if isExcludedName(rel[start:i], excludes) {
+					return true
+				}
+			}
+			start = i + 1
+		}
+	}
+	return false
+}
+
+func hasNoisySegment(key string) bool {
+	for _, segment := range defaultNoisySegments {
 		if strings.Contains(key, segment) {
 			return true
 		}
@@ -536,26 +728,17 @@ func hasNoisySegment(key string) bool {
 	return false
 }
 
-func isUnderAnyKey(key string, roots []string) bool {
+func isUnderAnyRootKey(key string, roots []rootKey) bool {
 	for _, root := range roots {
-		if sameOrUnderKey(key, root) {
+		if key == root.exact || strings.HasPrefix(key, root.prefix) {
 			return true
 		}
 	}
 	return false
 }
 
-func sameOrUnderKey(key, root string) bool {
-	if key == "" || root == "" {
-		return false
-	}
-	if key == root {
-		return true
-	}
-	if strings.HasSuffix(root, `\`) || strings.HasSuffix(root, `/`) {
-		return strings.HasPrefix(key, root)
-	}
-	return strings.HasPrefix(key, root+string(filepath.Separator))
+func existingPathKeys(paths []string) []rootKey {
+	return buildRootKeys(paths)
 }
 
 func pathKey(path string) string {
@@ -580,13 +763,22 @@ type watchChange struct {
 }
 
 type dirWatcher struct {
-	h    uintptr
-	once sync.Once
+	h      uintptr
+	stopEv uintptr
+	done   chan struct{}
+	once   sync.Once
 }
 
 func (w *dirWatcher) close() {
 	w.once.Do(func() {
-		procCloseHandle.Call(w.h)
+		if w.h != 0 && w.h != INVALID_HANDLE_VALUE {
+			procCloseHandle.Call(w.h)
+			w.h = 0
+		}
+		if w.stopEv != 0 {
+			procCloseHandle.Call(w.stopEv)
+			w.stopEv = 0
+		}
 	})
 }
 
@@ -598,10 +790,13 @@ var (
 	quickEntryIndex map[string]int
 )
 
+// startWatchers, öncelikli kullanıcı klasörleri için örtüşen (overlapped) ReadDirectoryChangesW izleyicilerini başlatır.
 func startWatchers() {
 	stopWatchers()
 	gen := atomic.AddInt64(&watchGen, 1)
-	roots := watchRoots
+	watchMu.Lock()
+	roots := append([]string(nil), watchRoots...)
+	watchMu.Unlock()
 	if len(roots) == 0 {
 		return
 	}
@@ -619,13 +814,21 @@ func startWatchers() {
 			FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
 			0,
 			OPEN_EXISTING,
-			FILE_FLAG_BACKUP_SEMANTICS,
+			FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OVERLAPPED,
 			0,
 		)
 		if h == INVALID_HANDLE_VALUE || h == 0 {
 			continue
 		}
-		active = append(active, activeWatcher{root: root, w: &dirWatcher{h: h}})
+		stopEv, _, _ := procCreateEventW.Call(0, 1, 0, 0)
+		if stopEv == 0 {
+			procCloseHandle.Call(h)
+			continue
+		}
+		active = append(active, activeWatcher{
+			root: root,
+			w:    &dirWatcher{h: h, stopEv: stopEv, done: make(chan struct{})},
+		})
 	}
 	handles := make([]*dirWatcher, 0, len(active))
 	for _, item := range active {
@@ -642,6 +845,7 @@ func startWatchers() {
 	}
 }
 
+// stopWatchers, tüm aktif klasör izleyicilerine durma olayı gönderir ve en fazla 500 ms içinde temiz kapanmalarını bekler.
 func stopWatchers() {
 	atomic.AddInt64(&watchGen, 1)
 	watchMu.Lock()
@@ -649,30 +853,81 @@ func stopWatchers() {
 	watchHandles = nil
 	watchMu.Unlock()
 	for _, w := range watchers {
-		procCancelIoEx.Call(w.h, 0)
-		w.close()
+		if w.stopEv != 0 {
+			procSetEvent.Call(w.stopEv)
+		}
+	}
+	if len(watchers) == 0 {
+		return
+	}
+	deadline := time.NewTimer(500 * time.Millisecond)
+	defer deadline.Stop()
+	for _, w := range watchers {
+		select {
+		case <-w.done:
+		case <-deadline.C:
+			return
+		}
 	}
 }
 
+// watchLoop, tek bir klasör için örtüşen G/Ç ile dosya sistemi değişikliklerini dinler ve durdurulduğunda güvenle temizler.
 func watchLoop(gen int64, root string, w *dirWatcher) {
+	defer close(w.done)
 	defer w.close()
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("watchLoop", r)
+		}
+	}()
+
+	ioEv, _, _ := procCreateEventW.Call(0, 1, 0, 0)
+	if ioEv == 0 {
+		return
+	}
+	defer procCloseHandle.Call(ioEv)
+
 	buffer := make([]byte, 64*1024)
+	handles := [2]uintptr{w.stopEv, ioEv}
+	var ov OVERLAPPED
 	for {
 		if atomic.LoadInt64(&watchGen) != gen {
 			return
 		}
-		var returned uint32
-		ret, _, _ := procReadDirectoryChangesW.Call(
+		procResetEvent.Call(ioEv)
+		ov = OVERLAPPED{HEvent: ioEv}
+		ret, _, err := procReadDirectoryChangesW.Call(
 			w.h,
 			uintptr(unsafe.Pointer(&buffer[0])),
 			uintptr(len(buffer)),
 			1,
 			FILE_NOTIFY_FILTER,
-			uintptr(unsafe.Pointer(&returned)),
 			0,
+			uintptr(unsafe.Pointer(&ov)),
 			0,
 		)
 		if ret == 0 {
+			errno, ok := err.(syscall.Errno)
+			if !ok || errno != ERROR_IO_PENDING {
+				runtime.KeepAlive(buffer)
+				runtime.KeepAlive(&ov)
+				return
+			}
+		}
+		waitRet, _, _ := procWaitForMultipleObjects.Call(2, uintptr(unsafe.Pointer(&handles[0])), 0, INFINITE)
+		if waitRet != WAIT_OBJECT_0+1 {
+			procCancelIoEx.Call(w.h, uintptr(unsafe.Pointer(&ov)))
+			var dummy uint32
+			procGetOverlappedResult.Call(w.h, uintptr(unsafe.Pointer(&ov)), uintptr(unsafe.Pointer(&dummy)), 1)
+			runtime.KeepAlive(buffer)
+			runtime.KeepAlive(&ov)
+			return
+		}
+		var returned uint32
+		okRet, _, _ := procGetOverlappedResult.Call(w.h, uintptr(unsafe.Pointer(&ov)), uintptr(unsafe.Pointer(&returned)), 0)
+		runtime.KeepAlive(buffer)
+		runtime.KeepAlive(&ov)
+		if okRet == 0 {
 			return
 		}
 		if returned == 0 {
@@ -688,7 +943,9 @@ func watchLoop(gen int64, root string, w *dirWatcher) {
 	}
 }
 
+// parseWatchChanges, ReadDirectoryChangesW tamponunu sınır doğrulamaları ve hariç tutma denetimiyle ayrıştırır.
 func parseWatchChanges(root string, buffer []byte) []watchChange {
+	excludes := getExcludeSegments()
 	var ops []watchChangeOp
 	offset := 0
 	for {
@@ -698,12 +955,17 @@ func parseWatchChanges(root string, buffer []byte) []watchChange {
 		next := *(*uint32)(unsafe.Pointer(&buffer[offset]))
 		action := *(*uint32)(unsafe.Pointer(&buffer[offset+4]))
 		nameLen := *(*uint32)(unsafe.Pointer(&buffer[offset+8]))
-		if nameLen == 0 || offset+12+int(nameLen) > len(buffer) {
+		if nameLen == 0 || nameLen%2 != 0 || int(nameLen) > len(buffer)-(offset+12) {
 			break
 		}
-		name := utf16BytesToString(buffer[offset+12 : offset+12+int(nameLen)])
-		ops = append(ops, watchChangeOp{action: action, path: filepath.Join(root, name)})
+		relName := utf16BytesToString(buffer[offset+12 : offset+12+int(nameLen)])
+		if !isExcludedRelPath(relName, excludes) {
+			ops = append(ops, watchChangeOp{action: action, path: filepath.Join(root, relName)})
+		}
 		if next == 0 {
+			break
+		}
+		if next < 12 || int(next) > len(buffer)-offset {
 			break
 		}
 		offset += int(next)
@@ -712,7 +974,7 @@ func parseWatchChanges(root string, buffer []byte) []watchChange {
 	for _, op := range ops {
 		switch op.action {
 		case FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME:
-			info, err := os.Stat(op.path)
+			info, err := os.Lstat(op.path)
 			if err != nil {
 				continue
 			}
@@ -734,49 +996,46 @@ func utf16BytesToString(b []byte) string {
 }
 
 func buildQuickEntryIndex(roots []string) {
-	rootKeys := make([]string, 0, len(roots))
-	for _, root := range roots {
-		rootKeys = append(rootKeys, pathKey(root))
-	}
+	rootKeys := buildRootKeys(roots)
 	app.mu.Lock()
 	defer app.mu.Unlock()
 	index := make(map[string]int)
 	for i, e := range app.entries {
-		if isUnderAnyKey(pathKey(e.Path), rootKeys) {
+		if isUnderAnyRootKey(e.LowerPath, rootKeys) {
 			index[e.LowerPath] = i
 		}
 	}
 	quickEntryIndex = index
 }
 
+// applyWatchChanges, canlı izleyici değişikliklerini yeni bir dilim kopyası oluşturmadan yerinde uygular.
 func applyWatchChanges(changes []watchChange, gen int64) {
 	app.mu.Lock()
 	defer app.mu.Unlock()
 	if atomic.LoadInt64(&watchGen) != gen {
 		return
 	}
-
-	var entries []fileEntry
-	ensureCopy := func() {
-		if entries == nil {
-			entries = make([]fileEntry, len(app.entries))
-			copy(entries, app.entries)
-		}
+	if quickEntryIndex == nil {
+		quickEntryIndex = make(map[string]int)
 	}
-	var delta int64
 
+	var delta int64
 	removeKey := func(key string) {
 		idx, ok := quickEntryIndex[key]
 		if !ok {
 			return
 		}
-		ensureCopy()
-		last := len(entries) - 1
-		moved := entries[last]
-		entries[idx] = moved
-		entries = entries[:last]
+		if idx < 0 || idx >= len(app.entries) {
+			delete(quickEntryIndex, key)
+			return
+		}
+		last := len(app.entries) - 1
+		moved := app.entries[last]
+		app.entries[idx] = moved
+		app.entries[last] = fileEntry{}
+		app.entries = app.entries[:last]
 		delete(quickEntryIndex, key)
-		if movedKey := moved.LowerPath; movedKey != key {
+		if movedKey := moved.LowerPath; movedKey != key && idx < len(app.entries) {
 			if _, exists := quickEntryIndex[movedKey]; exists {
 				quickEntryIndex[movedKey] = idx
 			}
@@ -784,13 +1043,18 @@ func applyWatchChanges(changes []watchChange, gen int64) {
 		delta--
 	}
 
+	var prefixKeys []string
 	for _, change := range changes {
 		if change.removeKey != "" {
 			prefix := change.removeKey + `\`
+			prefixKeys = prefixKeys[:0]
 			for key := range quickEntryIndex {
 				if strings.HasPrefix(key, prefix) {
-					removeKey(key)
+					prefixKeys = append(prefixKeys, key)
 				}
+			}
+			for _, key := range prefixKeys {
+				removeKey(key)
 			}
 			removeKey(change.removeKey)
 			continue
@@ -799,22 +1063,13 @@ func applyWatchChanges(changes []watchChange, gen int64) {
 			continue
 		}
 		entry := *change.add
-		if idx, ok := quickEntryIndex[entry.LowerPath]; ok {
-			ensureCopy()
-			entries[idx] = entry
+		if idx, ok := quickEntryIndex[entry.LowerPath]; ok && idx >= 0 && idx < len(app.entries) {
+			app.entries[idx] = entry
 			continue
 		}
-		if entries == nil {
-			app.entries = append(app.entries, entry)
-			quickEntryIndex[entry.LowerPath] = len(app.entries) - 1
-		} else {
-			entries = append(entries, entry)
-			quickEntryIndex[entry.LowerPath] = len(entries) - 1
-		}
+		app.entries = append(app.entries, entry)
+		quickEntryIndex[entry.LowerPath] = len(app.entries) - 1
 		delta++
-	}
-	if entries != nil {
-		app.entries = entries
 	}
 	if delta != 0 {
 		atomic.AddInt64(&indexedCount, delta)

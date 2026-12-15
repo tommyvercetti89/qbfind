@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"unicode/utf16"
@@ -47,6 +48,28 @@ func shellCopyTo(from string, to string) error {
 	return nil
 }
 
+// readPreviewBytes, yalnızca normal dosyaları gerçek disk boyutunu doğrulayıp bellek sınırıyla okur.
+func readPreviewBytes(path, ext string) ([]byte, bool) {
+	limit := int64(64 * 1024)
+	if isTextPreviewExtension(ext) {
+		limit = 256 * 1024
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, false
+	}
+	return data, true
+}
+
 func getTextPreview(path string, size int64, name string) (string, bool) {
 	if size > 256*1024 {
 		return "", false
@@ -55,8 +78,8 @@ func getTextPreview(path string, size int64, name string) (string, bool) {
 	if !isTextPreviewExtension(ext) && size > 64*1024 {
 		return "", false
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
+	data, ok := readPreviewBytes(path, ext)
+	if !ok {
 		return "", false
 	}
 	text, ok := decodePreviewText(data)
@@ -104,7 +127,7 @@ func decodePreviewText(data []byte) (string, bool) {
 	if checkLen > 4096 {
 		checkLen = 4096
 	}
-	if strings.Count(string(data[:checkLen]), "\x00") > 0 {
+	if bytes.IndexByte(data[:checkLen], 0) >= 0 {
 		return "", false
 	}
 	if utf8.Valid(data) {

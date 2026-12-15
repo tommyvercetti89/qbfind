@@ -15,11 +15,12 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) (result u
 	}()
 	switch msg {
 	case WM_CREATE:
+		app.hwnd = hwnd
 		createMenu(hwnd)
 		createControls(hwnd)
 		layoutControls(hwnd)
-		initIndexing()
-		procSetTimer.Call(hwnd, timerRefresh, 700, 0)
+		go initIndexing()
+		procSetTimer.Call(hwnd, timerRefresh, 600, 0)
 		return 0
 	case WM_SIZE:
 		layoutControls(hwnd)
@@ -52,6 +53,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) (result u
 				procSetTimer.Call(hwnd, timerSearch, 80, 0)
 			}
 		case idBtnOpen:
+			recordSearchHistory()
 			openSelected()
 		case idBtnPreview:
 			previewSelected()
@@ -69,6 +71,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) (result u
 			showSelectedInExplorer()
 		case idBtnRefresh:
 			startIndexing(true)
+			procSetTimer.Call(hwnd, timerRefresh, 600, 0)
 			runSearch()
 		case idBtnInfo:
 			showSelectedInfo()
@@ -117,6 +120,9 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) (result u
 			runSearch()
 		case timerRefresh:
 			refreshFromIndex()
+		case timerHistory:
+			procKillTimer.Call(hwnd, timerHistory)
+			recordSearchHistory()
 		}
 		return 0
 	case WM_SEARCHDONE:
@@ -186,6 +192,10 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) (result u
 		atomicAddInt64(&scanID, 1)
 		stopWatchers()
 	case WM_DESTROY:
+		procKillTimer.Call(hwnd, timerSearch)
+		procKillTimer.Call(hwnd, timerRefresh)
+		procKillTimer.Call(hwnd, timerHistory)
+		cleanupTheme()
 		procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -287,7 +297,7 @@ func createMenu(hwnd uintptr) {
 
 	enFlag := uintptr(MF_STRING)
 	trFlag := uintptr(MF_STRING)
-	if app.language == langTurkish {
+	if getLanguage() == langTurkish {
 		trFlag |= MF_CHECKED
 	} else {
 		enFlag |= MF_CHECKED

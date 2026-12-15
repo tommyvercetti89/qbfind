@@ -44,7 +44,7 @@ func desktopPath() string {
 
 func formatEntrySize(e fileEntry) string {
 	if e.IsDir {
-		if app.language == langTurkish {
+		if getLanguage() == langTurkish {
 			return "<KLASÖR>"
 		}
 		return "<DIR>"
@@ -75,7 +75,7 @@ func formatInt(v int64) string {
 	}
 	b.WriteString(s[:first])
 	for i := first; i < n; i += 3 {
-		if app.language == langTurkish {
+		if getLanguage() == langTurkish {
 			b.WriteByte('.')
 		} else {
 			b.WriteByte(',')
@@ -177,6 +177,13 @@ func getWindowText(hwnd uintptr) string {
 	buf := make([]uint16, length+1)
 	procGetWindowText.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), length+1)
 	return syscall.UTF16ToString(buf)
+}
+
+// setWindowText, pencere veya denetim metnini UTF-16 işaretçisiyle günceller.
+func setWindowText(hwnd uintptr, text string) {
+	if hwnd != 0 {
+		procSetWindowText.Call(hwnd, uintptr(unsafe.Pointer(utf16Ptr(text))))
+	}
 }
 
 func registerClipboardFormat(name string) uint32 {

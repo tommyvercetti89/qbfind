@@ -40,8 +40,9 @@ func openSettingsWindow() {
 		procSetForegroundWindow.Call(settingsHwnd)
 		return
 	}
-	settingsValue = loadSettings()["exclude"]
-	settingsDrivesVal = loadSettings()["drives"]
+	sMap := loadSettings()
+	settingsValue = sMap["exclude"]
+	settingsDrivesVal = sMap["drives"]
 	hInst, _, _ := procGetModuleHandle.Call(0)
 	var mainRect RECT
 	procGetWindowRect.Call(app.hwnd, uintptr(unsafe.Pointer(&mainRect)))

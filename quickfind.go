@@ -4,6 +4,7 @@ package main
 
 import (
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -54,6 +55,7 @@ const (
 
 	timerSearch  = 1
 	timerRefresh = 2
+	timerHistory = 3
 )
 
 const (
@@ -105,6 +107,8 @@ const (
 	LVM_INSERTCOLUMNW            = LVM_FIRST + 97
 	LVM_SETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 54
 
+	LVIF_TEXT     = 0x0001
+	LVIF_IMAGE    = 0x0002
 	LVIF_STATE    = 0x0008
 	LVCF_FMT      = 0x0001
 	LVCF_WIDTH    = 0x0002
@@ -181,6 +185,10 @@ const (
 	FILE_SHARE_DELETE              = 0x00000004
 	OPEN_EXISTING                  = 3
 	FILE_FLAG_BACKUP_SEMANTICS     = 0x02000000
+	FILE_FLAG_OVERLAPPED           = 0x40000000
+	ERROR_IO_PENDING               = 997
+	WAIT_OBJECT_0                  = 0x00000000
+	INFINITE                       = 0xFFFFFFFF
 	INVALID_HANDLE_VALUE           = ^uintptr(0)
 	FILE_NOTIFY_CHANGE_FILE_NAME   = 0x00000001
 	FILE_NOTIFY_CHANGE_DIR_NAME    = 0x00000002
@@ -297,6 +305,11 @@ var (
 	procReadDirectoryChangesW = kernel32.NewProc("ReadDirectoryChangesW")
 	procCloseHandle           = kernel32.NewProc("CloseHandle")
 	procCancelIoEx            = kernel32.NewProc("CancelIoEx")
+	procCreateEventW          = kernel32.NewProc("CreateEventW")
+	procSetEvent              = kernel32.NewProc("SetEvent")
+	procResetEvent            = kernel32.NewProc("ResetEvent")
+	procWaitForMultipleObjects = kernel32.NewProc("WaitForMultipleObjects")
+	procGetOverlappedResult   = kernel32.NewProc("GetOverlappedResult")
 	procGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
 	procGlobalLock       = kernel32.NewProc("GlobalLock")
 	procGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
@@ -457,6 +470,14 @@ type LVCOLUMN struct {
 	CxMin      int32
 	CxDefault  int32
 	CxIdeal    int32
+}
+
+type OVERLAPPED struct {
+	Internal     uintptr
+	InternalHigh uintptr
+	Offset       uint32
+	OffsetHigh   uint32
+	HEvent       uintptr
 }
 
 type SHFILEOPSTRUCT struct {
@@ -735,9 +756,10 @@ var (
 	scanning     int32
 	scanID       int64
 
-	priorityRootKeys []string
-	userRootKeys     []string
-	noisyRootKeys    []string
+	priorityRootKeys []rootKey
+	userRootKeys     []rootKey
+	noisyRootKeys    []rootKey
+	configMu         sync.RWMutex
 	excludeSegments  []string
 	selectedDrives   []string
 
@@ -749,6 +771,7 @@ var (
 )
 
 func main() {
+	debug.SetGCPercent(50)
 	runtime.LockOSThread()
 	initDpiAwareness()
 	procSetErrorMode.Call(SEM_FAILCRITICALERRORS)
@@ -817,11 +840,12 @@ func main() {
 		}
 		if msg.Message == WM_KEYDOWN {
 			switch {
-			case msg.WParam == VK_ESCAPE:
-				procSetWindowText.Call(app.hSearch, uintptr(unsafe.Pointer(utf16Ptr(""))))
+			case msg.WParam == VK_ESCAPE && (msg.Hwnd == app.hSearch || msg.Hwnd == app.hList || msg.Hwnd == app.hwnd):
+				setWindowText(app.hSearch, "")
 			case msg.Hwnd == app.hList:
 				switch {
 				case msg.WParam == VK_RETURN:
+					recordSearchHistory()
 					openSelected()
 					continue
 				case msg.WParam == VK_SPACE:

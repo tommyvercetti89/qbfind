@@ -30,6 +30,8 @@ export function GetReleasesURL():Promise<string>;
 
 export function GetSavedSearches():Promise<Array<string>>;
 
+export function GetStatus():Promise<Record<string, any>>;
+
 export function OpenFile(arg1:string):Promise<void>;
 
 export function OpenURL(arg1:string):Promise<void>;

@@ -59,7 +59,7 @@ To maintain high code quality, performance, and cross-compatibility, please foll
 *   If you add any text label, button, tooltip, right-click menu item, or alert popup, you **MUST** add localizations for both:
     *   **English (`en`)**
     *   **Turkish (`tr`)**
-*   Update these in the translation dictionaries in both `settings.go` (for Win32 Classic) and `main.js` (for Wails Premium).
+*   Update these in the translation dictionaries in both `settings.go` (for Win32 Classic) and `wailsapp/frontend/src/i18n.js` (for Wails Premium).
 
 ### D. ✅ Local Quality Checks
 Run these before opening a PR:
@@ -67,11 +67,14 @@ Run these before opening a PR:
 ```powershell
 # Classic edition (repository root)
 go vet -unsafeptr=false ./...
+go test ./...
 go build .
 
 # Premium edition
 cd wailsapp
 go vet -unsafeptr=false ./...
+go test ./...
+npm --prefix frontend run test:i18n
 wails build
 ```
 

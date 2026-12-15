@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"runtime/debug"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -12,6 +13,7 @@ import (
 var assets embed.FS
 
 func main() {
+	debug.SetGCPercent(50)
 	// Create an instance of the app structure
 	app := NewApp()
 

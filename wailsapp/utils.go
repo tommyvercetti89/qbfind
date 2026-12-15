@@ -44,7 +44,7 @@ func desktopPath() string {
 
 func formatEntrySize(e fileEntry) string {
 	if e.IsDir {
-		if app.language == langTurkish {
+		if getLanguage() == langTurkish {
 			return "<KLASÖR>"
 		}
 		return "<DIR>"
@@ -75,7 +75,7 @@ func formatInt(v int64) string {
 	}
 	b.WriteString(s[:first])
 	for i := first; i < n; i += 3 {
-		if app.language == langTurkish {
+		if getLanguage() == langTurkish {
 			b.WriteByte('.')
 		} else {
 			b.WriteByte(',')

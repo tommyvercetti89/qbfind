@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,14 +40,16 @@ var (
 	scanning     int32
 	scanID       int64
 
-	priorityRootKeys []string
-	userRootKeys     []string
-	noisyRootKeys    []string
+	priorityRootKeys []rootKey
+	userRootKeys     []rootKey
+	noisyRootKeys    []rootKey
+	configMu         sync.RWMutex
 	excludeSegments  []string
 	selectedDrives   []string
 
 	cfPreferredDropEffect uint16
 	oleKeepAlive          sync.Map
+	dragging              int32
 )
 
 type App struct {
@@ -99,7 +103,7 @@ func (a *App) startup(ctx context.Context) {
 	selectedDrives = loadDrives()
 	logf("QBFind Premium starting (version=%s, language=%s)", AppVersion, a.language)
 
-	// Status emitter: only notifies the frontend when the index count or scanning state changes
+	// Status emitter: only notifies the frontend when the index count, scanning state, or language changes
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -108,6 +112,7 @@ func (a *App) startup(ctx context.Context) {
 		}()
 		lastCount := int64(-1)
 		lastScanning := false
+		lastLang := ""
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -117,11 +122,13 @@ func (a *App) startup(ctx context.Context) {
 			case <-ticker.C:
 				count := atomic.LoadInt64(&indexedCount)
 				isScanning := atomic.LoadInt32(&scanning) != 0
-				if count == lastCount && isScanning == lastScanning {
+				lang := getLanguage()
+				if count == lastCount && isScanning == lastScanning && lang == lastLang {
 					continue
 				}
 				lastCount = count
 				lastScanning = isScanning
+				lastLang = lang
 				wailsruntime.EventsEmit(a.ctx, "status_update", map[string]interface{}{
 					"count":    count,
 					"scanning": isScanning,
@@ -131,50 +138,129 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}()
 
-	// Load the cached index for instant results, falling back to a full scan
-	initIndexing()
+	// Load the cached index asynchronously so the window renders immediately
+	go initIndexing()
+}
+
+// GetStatus, açılışta olay yarışı oluştuğunda arayüzün anlık dizin ve tarama durumunu çekmesini sağlar.
+func (a *App) GetStatus() map[string]interface{} {
+	return map[string]interface{}{
+		"count":    atomic.LoadInt64(&indexedCount),
+		"scanning": atomic.LoadInt32(&scanning) != 0,
+		"suffix":   scanSuffix(),
+	}
 }
 
 func (a *App) shutdown(ctx context.Context) {
 	logf("QBFind Premium shutting down")
+	atomic.AddInt64(&scanID, 1)
 	stopWatchers()
 	a.quitOnce.Do(func() {
 		close(a.quit)
 	})
 }
 
+// validateLocalPath, Wails IPC sınırından gelen yerel dosya yollarının denetim karakteri içermediğini doğrular.
+func validateLocalPath(path string) (string, bool) {
+	if path == "" {
+		return "", false
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x20 || path[i] == 0x7F {
+			return "", false
+		}
+	}
+	cleaned := filepath.Clean(path)
+	if cleaned == "." || cleaned == "" {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// validateFileName, yeniden adlandırma adının Windows kurallarına ve ayrılmış aygıt adlarına uygun olup olmadığını doğrular.
+func validateFileName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 255 {
+		return false
+	}
+	last := name[len(name)-1]
+	if last == '.' || last == ' ' {
+		return false
+	}
+	if strings.ContainsAny(name, `\/:*?"<>|`) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7F {
+			return false
+		}
+	}
+	stem := name
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return false
+	}
+	return true
+}
+
 func (a *App) Search(query string) (results []fileEntry) {
 	defer func() {
 		if r := recover(); r != nil {
 			logPanic("Search", r)
-			results = nil
+			results = []fileEntry{}
 		}
 	}()
-	return searchIndex(query, maxResults)
+	gen := atomic.AddInt64(&searchGen, 1)
+	res := searchIndexWithGen(query, maxResults, gen)
+	if res == nil {
+		return []fileEntry{}
+	}
+	return res
 }
 
 func (a *App) OpenFile(path string) {
-	shellExecute(0, "open", path, "", "")
+	clean, ok := validateLocalPath(path)
+	if !ok {
+		return
+	}
+	shellExecute(0, "open", clean, "", "")
 }
 
 func (a *App) ShowInExplorer(path string) {
-	args := `/select,"` + path + `"`
+	clean, ok := validateLocalPath(path)
+	if !ok {
+		return
+	}
+	clean = strings.ReplaceAll(clean, `"`, "")
+	args := `/select,"` + clean + `"`
 	shellExecute(0, "open", "explorer.exe", args, "")
 }
 
 func (a *App) CopyPath(path string) string {
-	if err := setClipboardText(path); err != nil {
+	clean, ok := validateLocalPath(path)
+	if !ok {
+		return ui().WarnSelect
+	}
+	if err := setClipboardText(clean); err != nil {
 		return err.Error()
 	}
 	return ui().StatusCopiedPath
 }
 
 func (a *App) CopyToDesktop(path string) string {
+	clean, ok := validateLocalPath(path)
+	if !ok {
+		return ui().WarnSelect
+	}
 	desktop := desktopPath()
 	if desktop == "" {
 		return ui().WarnDesktopMissing
 	}
-	if err := shellCopyTo(path, desktop); err != nil {
+	if err := shellCopyTo(clean, desktop); err != nil {
 		return err.Error()
 	}
 	return ui().StatusCopiedDesktop
@@ -187,7 +273,20 @@ func (a *App) GetPreview(path string, size int64, name string) (result PreviewRe
 			result = PreviewResult{Success: false, Text: ui().PreviewOpenFailed, Size: size, Name: name}
 		}
 	}()
-	text, ok := getTextPreview(path, size, name)
+	clean, ok := validateLocalPath(path)
+	if !ok {
+		return PreviewResult{Success: false, Text: ui().PreviewOpenFailed, Size: size, Name: name}
+	}
+	if info, err := os.Lstat(clean); err == nil && info.IsDir() {
+		return PreviewResult{
+			Success: false,
+			Text:    ui().PreviewOpenFailed,
+			IsText:  false,
+			Size:    size,
+			Name:    name,
+		}
+	}
+	text, ok := getTextPreview(clean, size, name)
 	if ok {
 		return PreviewResult{
 			Success: true,
@@ -197,7 +296,7 @@ func (a *App) GetPreview(path string, size int64, name string) (result PreviewRe
 			Name:    name,
 		}
 	}
-	ret := shellExecute(0, "preview", path, "", "")
+	ret := shellExecute(0, "preview", clean, "", "")
 	if ret <= 32 {
 		return PreviewResult{
 			Success: false,
@@ -221,7 +320,7 @@ func (a *App) StartScan(reset bool) {
 }
 
 func (a *App) GetLanguage() string {
-	return a.language
+	return getLanguage()
 }
 
 func (a *App) SetLanguage(lang string) {
@@ -256,10 +355,25 @@ func (a *App) SetExclude(raw string) string {
 	return ui().SettingsSaved
 }
 
+func validateLocalPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if clean, ok := validateLocalPath(p); ok {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
 func (a *App) StartDrag(paths []string) {
-	if len(paths) == 0 {
+	cleanPaths := validateLocalPaths(paths)
+	if len(cleanPaths) == 0 {
 		return
 	}
+	if !atomic.CompareAndSwapInt32(&dragging, 0, 1) {
+		return
+	}
+	defer atomic.StoreInt32(&dragging, 0)
 	defer func() {
 		if r := recover(); r != nil {
 			logPanic("StartDrag", r)
@@ -269,39 +383,45 @@ func (a *App) StartDrag(paths []string) {
 	defer runtime.UnlockOSThread()
 	procOleInitialize.Call(0)
 	defer procOleUninitialize.Call()
-	doDragFiles(paths)
+	doDragFiles(cleanPaths)
 }
 
 func (a *App) CutFiles(paths []string) string {
-	if len(paths) == 0 {
+	cleanPaths := validateLocalPaths(paths)
+	if len(cleanPaths) == 0 {
 		return ui().WarnSelect
 	}
-	if err := setClipboardFiles(paths, true); err != nil {
+	if err := setClipboardFiles(cleanPaths, true); err != nil {
 		return err.Error()
 	}
 	return ui().StatusCut
 }
 
 func (a *App) DeleteToRecycleBin(paths []string) string {
-	if len(paths) == 0 {
+	cleanPaths := validateLocalPaths(paths)
+	if len(cleanPaths) == 0 {
 		return ui().WarnSelect
 	}
 	if a.ctx != nil {
 		confirm, err := wailsruntime.MessageDialog(a.ctx, wailsruntime.MessageDialogOptions{
 			Type:    wailsruntime.QuestionDialog,
 			Title:   ui().DeleteTitle,
-			Message: fmt.Sprintf(ui().ConfirmDeleteText, len(paths)),
+			Message: fmt.Sprintf(ui().ConfirmDeleteText, len(cleanPaths)),
 		})
 		if err != nil || confirm != "Yes" {
 			return ui().CopyCanceled
 		}
 	}
-	fromMulti := utf16Multi(paths)
+	fromMulti := utf16Multi(cleanPaths)
+	flags := uint16(FOF_ALLOWUNDO)
+	if a.ctx != nil {
+		flags |= FOF_NOCONFIRMATION
+	}
 	op := SHFILEOPSTRUCT{
 		Hwnd:   0,
 		WFunc:  FO_DELETE,
 		PFrom:  &fromMulti[0],
-		FFlags: FOF_ALLOWUNDO,
+		FFlags: flags,
 	}
 	ret, _, _ := procSHFileOperation.Call(uintptr(unsafe.Pointer(&op)))
 	runtimeKeepAlive(fromMulti)
@@ -311,22 +431,34 @@ func (a *App) DeleteToRecycleBin(paths []string) string {
 	if op.FAnyOperationsAborted != 0 {
 		return ui().CopyCanceled
 	}
-	removeEntriesByPath(paths)
+	removeEntriesByPath(cleanPaths)
 	return ui().StatusDeleted
 }
 
 func (a *App) RenameFile(path string, newName string) string {
-	newName = strings.TrimSpace(newName)
-	if newName == "" || strings.ContainsAny(newName, `\/:*?"<>|`) {
+	cleanPath, ok := validateLocalPath(path)
+	if !ok {
 		return ui().RenameInvalid
 	}
-	newPath := filepath.Join(filepath.Dir(path), newName)
-	if err := os.Rename(path, newPath); err != nil {
+	newName = strings.TrimSpace(newName)
+	if !validateFileName(newName) {
+		return ui().RenameInvalid
+	}
+	newPath := filepath.Join(filepath.Dir(cleanPath), newName)
+	if !strings.EqualFold(cleanPath, newPath) {
+		if _, err := os.Lstat(newPath); err == nil {
+			return ui().RenameInvalid
+		}
+	}
+	if err := os.Rename(cleanPath, newPath); err != nil {
 		return err.Error()
 	}
-	if info, err := os.Stat(newPath); err == nil {
-		updateMasterEntryByLowerPath(searchFold(path), makeEntry(newPath, newName, info, info.IsDir()))
-		buildQuickEntryIndex(watchRoots)
+	if info, err := os.Lstat(newPath); err == nil {
+		updateMasterEntryByLowerPath(cleanPath, makeEntry(newPath, newName, info, info.IsDir()))
+		watchMu.Lock()
+		roots := append([]string(nil), watchRoots...)
+		watchMu.Unlock()
+		buildQuickEntryIndex(roots)
 	}
 	return ui().StatusRenamed
 }
@@ -369,7 +501,7 @@ func (a *App) CheckForUpdate() string {
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return ""
 	}
 	tag := strings.TrimPrefix(payload.TagName, "v")
@@ -379,14 +511,15 @@ func (a *App) CheckForUpdate() string {
 	return payload.TagName
 }
 
-func (a *App) OpenURL(url string) {
+func (a *App) OpenURL(rawURL string) {
 	if a.ctx == nil {
 		return
 	}
-	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return
 	}
-	wailsruntime.BrowserOpenURL(a.ctx, url)
+	wailsruntime.BrowserOpenURL(a.ctx, u.String())
 }
 
 func (a *App) GetReleasesURL() string {

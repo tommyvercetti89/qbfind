@@ -76,7 +76,6 @@ body, html {
   width: 16px;
   height: 16px;
   color: var(--accent-violet);
-  animation: logo-pulse 4s infinite ease-in-out;
 }
 
 .titlebar-controls {
@@ -339,7 +338,8 @@ body, html {
   border-radius: 6px;
   cursor: pointer;
   border: 1px solid transparent;
-  transition: all 0.15s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+  contain: layout style paint;
   font-size: 13px;
   position: relative;
 }
@@ -409,8 +409,7 @@ body, html {
 
 .results-placeholder svg.pulse-icon {
   color: var(--accent-violet);
-  opacity: 0.15;
-  animation: logo-pulse 3s infinite ease-in-out;
+  opacity: 0.25;
 }
 
 .results-placeholder p {
@@ -542,8 +541,11 @@ body, html {
 
 .pulse-dot.ready {
   background-color: var(--accent-green);
-  box-shadow: 0 0 8px var(--accent-green);
-  animation: dot-pulse 2.5s infinite ease-in-out;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.5);
+}
+
+body.window-hidden .pulse-dot.scanning {
+  animation-play-state: paused;
 }
 
 .status-right {
@@ -570,19 +572,21 @@ body, html {
   width: 100vw;
   height: 100vh;
   background-color: rgba(0, 0, 0, 0.85);
-  backdrop-filter: blur(8px);
   z-index: 2000;
   display: flex;
   align-items: center;
   justify-content: center;
   opacity: 0;
   visibility: hidden;
-  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  pointer-events: none;
+  transition: opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1), visibility 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .modal-overlay.visible {
   opacity: 1;
   visibility: visible;
+  pointer-events: auto;
+  backdrop-filter: blur(8px);
 }
 
 .modal-container {
@@ -1213,4 +1217,16 @@ textarea:focus-visible {
 .result-row:focus-visible {
   outline: 2px solid var(--accent-violet);
   outline-offset: -2px;
+}
+
+#info-modal-text {
+  white-space: pre-line;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
