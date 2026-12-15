@@ -31,7 +31,7 @@ QBFind v2.1.0 delivers major performance, stability, and security improvements a
 
 ## Downloads & Verification
 
-*   **QBFind Classic (`QBFind_Classic_v2.1.0.zip`)**: Standalone Cgo-free native Win32 portable executable.
-*   **QBFind Premium (`QBFind_Premium_v2.1.0.zip`)**: Portable WebView2 desktop executable.
-*   **QBFind Premium Installer (`wailsapp-amd64-installer.exe`)**: Standard Windows NSIS installer.
+*   **QBFind Classic (`QBFind_Classic.exe` / `QBFind_Classic_v2.1.0.zip`)**: Standalone Cgo-free native Win32 portable executable (stripped, `-trimpath`, `-buildvcs=false`, zero host/VCS metadata).
+*   **QBFind Premium (`QBFind_Premium.exe` / `QBFind_Premium_v2.1.0.zip`)**: Standalone portable WebView2 desktop executable (stripped, `-trimpath`, `-buildvcs=false`, zero host/VCS metadata).
+*   **Checksums (`SHA256SUMS.txt`)**: SHA-256 verification digests for all standalone executables and ZIP archives.
 *   All changes are verified with `go vet -unsafeptr=false ./...`, `go test ./...` (including race detector runs locally), and frontend i18n parity checks (`npm --prefix frontend run test:i18n`).

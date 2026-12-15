@@ -20,7 +20,9 @@ jobs:
           cache: true
 
       - name: Build
-        run: go build -trimpath -ldflags "-s -w -H windowsgui -X main.appVersion=${{ github.ref_name }}" -o QBFind_Classic.exe .
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -buildvcs=false -ldflags "-s -w -H windowsgui -buildid= -X main.appVersion=${{ github.ref_name }}" -o QBFind_Classic.exe .
 
       - name: Package
         shell: pwsh
@@ -29,7 +31,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: classic
-          path: QBFind_Classic_*.zip
+          path: |
+            QBFind_Classic.exe
+            QBFind_Classic_*.zip
 
   wails:
     name: Premium (Wails)
@@ -56,16 +60,21 @@ jobs:
 
       # NOTE: code signing requires a certificate and is intentionally not configured here.
       - name: Build (exe + NSIS installer)
-        run: wails build -clean -trimpath -nsis -ldflags "-s -w -X main.AppVersion=${{ github.ref_name }}" -o QBFind_Premium.exe
+        env:
+          CGO_ENABLED: "0"
+        run: wails build -clean -trimpath -nsis -ldflags "-s -w -buildid= -X main.AppVersion=${{ github.ref_name }}" -o QBFind_Premium.exe
 
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path "build\bin\QBFind_Premium.exe" -DestinationPath "QBFind_Premium_${{ github.ref_name }}.zip"
+        run: |
+          Copy-Item -Force "build\bin\QBFind_Premium.exe" "QBFind_Premium.exe"
+          Compress-Archive -Path "QBFind_Premium.exe" -DestinationPath "QBFind_Premium_${{ github.ref_name }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: premium
           path: |
+            wailsapp/QBFind_Premium.exe
             wailsapp/QBFind_Premium_*.zip
             wailsapp/build/bin/*installer*.exe
 
@@ -80,12 +89,19 @@ jobs:
         with:
           merge-multiple: true
 
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: sha256sum QBFind_Classic.exe QBFind_Premium.exe QBFind_Classic_*.zip QBFind_Premium_*.zip > SHA256SUMS.txt
+
       - uses: softprops/action-gh-release@v2
         with:
           name: "QBFind ${{ github.ref_name }}"
           body_path: RELEASE_NOTES.md
           generate_release_notes: false
           files: |
+            QBFind_Classic.exe
+            QBFind_Premium.exe
             QBFind_Classic_*.zip
             QBFind_Premium_*.zip
+            SHA256SUMS.txt
             *installer*.exe
