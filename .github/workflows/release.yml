@@ -20,7 +20,7 @@ jobs:
           cache: true
 
       - name: Build
-        run: go build -ldflags "-s -w -H windowsgui" -o QBFind_Classic.exe .
+        run: go build -trimpath -ldflags "-s -w -H windowsgui -X main.appVersion=${{ github.ref_name }}" -o QBFind_Classic.exe .
 
       - name: Package
         shell: pwsh
@@ -74,13 +74,17 @@ jobs:
     needs: [classic, wails]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
 
       - uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: "QBFind ${{ github.ref_name }}"
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             QBFind_Classic_*.zip
             QBFind_Premium_*.zip

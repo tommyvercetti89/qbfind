@@ -3,6 +3,8 @@
 package main
 
 import (
+	"fmt"
+	"strings"
 	"unsafe"
 )
 
@@ -79,7 +81,8 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) (result u
 			procSendMessage.Call(hwnd, WM_CLOSE, 0, 0)
 		case idMenuAbout:
 			s := ui()
-			info(s.AboutTitle, s.AboutMessage)
+			ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(appVersion), "v"), "V")
+			info(s.AboutTitle, fmt.Sprintf("QBFind Classic v%s\n\n%s", ver, s.AboutMessage))
 		case idMenuCheckUpdate:
 			checkForUpdates()
 		case idLangEnglish:

@@ -386,7 +386,7 @@ func checkForUpdates() {
 			postNotice(&uiNotice{title: s.InfoTitle, text: s.UpdateFailed})
 			return
 		}
-		if tag == "" || compareVersions(strings.TrimPrefix(tag, "v"), appVersion) <= 0 {
+		if tag == "" || compareVersions(tag, appVersion) <= 0 {
 			postNotice(&uiNotice{title: s.InfoTitle, text: s.UpdateNone})
 			return
 		}
@@ -422,16 +422,39 @@ func fetchLatestTag() (string, error) {
 	return payload.TagName, nil
 }
 
+// parseSemver, sürüm dizesini başındaki v/V, boşluk, derleme etiketi (+...) ve ön sürüm (-...) kısımlarından ayırarak çözümler.
+func parseSemver(raw string) ([]int, string) {
+	s := strings.TrimSpace(raw)
+	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
+		s = s[1:]
+	}
+	if i := strings.IndexByte(s, '+'); i >= 0 {
+		s = s[:i]
+	}
+	pre := ""
+	if i := strings.IndexByte(s, '-'); i >= 0 {
+		pre = s[i+1:]
+		s = s[:i]
+	}
+	parts := strings.Split(s, ".")
+	nums := make([]int, len(parts))
+	for i, p := range parts {
+		nums[i], _ = strconv.Atoi(p)
+	}
+	return nums, pre
+}
+
+// compareVersions, iki SemVer dizesini (ön sürüm ve v öneki dahil) karşılaştırır; a > b ise 1, a < b ise -1, eşitse 0 döndürür.
 func compareVersions(a string, b string) int {
-	as := strings.Split(a, ".")
-	bs := strings.Split(b, ".")
+	as, preA := parseSemver(a)
+	bs, preB := parseSemver(b)
 	for i := 0; i < len(as) || i < len(bs); i++ {
 		av, bv := 0, 0
 		if i < len(as) {
-			av, _ = strconv.Atoi(as[i])
+			av = as[i]
 		}
 		if i < len(bs) {
-			bv, _ = strconv.Atoi(bs[i])
+			bv = bs[i]
 		}
 		if av != bv {
 			if av > bv {
@@ -440,7 +463,20 @@ func compareVersions(a string, b string) int {
 			return -1
 		}
 	}
-	return 0
+	if preA == preB {
+		return 0
+	}
+	// Kararlı sürüm (pre == ""), aynı numaralı ön sürümden (pre != "") her zaman daha yenidir.
+	if preA == "" {
+		return 1
+	}
+	if preB == "" {
+		return -1
+	}
+	if preA > preB {
+		return 1
+	}
+	return -1
 }
 
 func shellExecute(hwnd uintptr, verb, file, params, dir string) uintptr {

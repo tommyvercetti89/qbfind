@@ -39,8 +39,6 @@ const (
 	idMenuTheme        = 1206
 	idMenuCheckUpdate  = 1103
 
-	appVersion = "2.0.0"
-
 	idMenuHistoryBase = 2200
 	idMenuSavedBase   = 2300
 	maxMenuItems      = 15
@@ -57,6 +55,9 @@ const (
 	timerRefresh = 2
 	timerHistory = 3
 )
+
+// appVersion, derleme sırasında -ldflags "-X main.appVersion=..." ile güncellenebilir.
+var appVersion = "2.1.0"
 
 const (
 	WS_OVERLAPPED       = 0x00000000

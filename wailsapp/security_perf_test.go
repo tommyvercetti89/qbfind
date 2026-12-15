@@ -381,3 +381,23 @@ func TestParseDateRangeOpenSpanAndGetStatus(t *testing.T) {
 		t.Fatal("GetStatus suffix alanı eksik")
 	}
 }
+
+// TestCompareVersionsSemverEdgeCases, v öneki, ön sürüm ve derleme metadatası içeren SemVer dizelerini doğrular.
+func TestCompareVersionsSemverEdgeCases(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"v2.1.0", "2.1.0", 0},
+		{" v2.1.0 ", "V2.0.0", 1},
+		{"2.1.0", "2.1.0-rc.1", 1},
+		{"2.1.0-rc.1", "2.1.0", -1},
+		{"2.1.0+build.42", "2.1.0", 0},
+		{"2.10.0", "2.2.0", 1},
+	}
+	for _, c := range cases {
+		if got := compareVersions(c.a, c.b); got != c.want {
+			t.Errorf("compareVersions(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}

@@ -25,7 +25,7 @@ cd frontend
 npm install
 npm run build
 cd ..
-go build -trimpath -tags desktop,production -ldflags "-s -w -H windowsgui -X main.AppVersion=2.0.0" -o QBFind_Premium.exe .
+go build -trimpath -tags desktop,production -ldflags "-s -w -H windowsgui -X main.AppVersion=2.1.0" -o QBFind_Premium.exe .
 ```
 
 ## Quality Checks
